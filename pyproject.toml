@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contact-manager"
+version = "0.1.0"
+description = "Multi-user address book over MCP (Streamable HTTP) and CLI, authenticated with bearer tokens"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [
+    { name = "vistart", email = "i@vistart.me" }
+]
+dependencies = [
+    "mcp[cli]>=2.0",
+    "python-dotenv>=1.0",
+    # Pinyin search. Pure Python, no transitive dependencies, no database
+    # extension: the transliteration is computed in `prepare_save_data` and
+    # stored in `contacts.name_pinyin`, so search stays a plain ILIKE.
+    # See .claude/plan/2026-09-30/contact-manager.md section 4.
+    "pypinyin>=0.51",
+    "rhosocial-activerecord>=1.0.0.dev0,<2.0.0",
+    "rhosocial-activerecord-postgres>=1.0.0.dev0,<2.0.0",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5.0",
+]
+dev = [
+    "black",
+    "isort",
+    "mypy",
+    "ruff",
+]
+
+[project.scripts]
+contact-manager = "contact_manager.cli:main"
+contact-manager-setup-db = "contact_manager.setup_db:main"
+contact-manager-mcp = "contact_manager.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

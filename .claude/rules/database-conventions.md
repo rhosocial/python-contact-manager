@@ -1,0 +1,341 @@
+# Database Conventions
+
+## Table and index names
+
+Never write a table or index name out by hand. Every name comes from
+`src/contact_manager/tables.py`, which the model (`__table_name__`) and the DDL
+(`schema/*.py`) both import.
+
+```python
+from ..tables import CONTACTS
+
+class Contact(...):
+    __table_name__ = CONTACTS
+```
+
+A typo in either the model or the DDL is silent at import time and only surfaces
+as a relation that does not exist, so the two are derived from one constant
+instead of being kept in step by hand.
+
+Prefixes are not decoration — see rule 11 in `AGENTS.md`. Index names in
+particular are schema-global in PostgreSQL (constraint names are not), so two
+services both calling an index `ix_users_username` collide on the second
+`CREATE INDEX`. Let constraints stay anonymous so Postgres names them after the
+table and column.
+
+## Model Pattern
+
+Models live in `src/contact_manager/models/`, one class per file, and are
+imported from the package rather than from submodules:
+
+```python
+from .models import Contact
+```
+
+```python
+class MyModel(UserOwnedMixin, JsonbListMixin,
+              DefaultTimestampMixin, DefaultAsyncSoftDeleteMixin, AsyncActiveRecord):
+    __table_name__ = MY_TABLE          # from tables.py
+    __pk_auto_generated__ = True
+    __query_class__ = UserScopedQuery   # only if it is owned by a user
+    id: Optional[int] = None
+    # ... fields
+```
+
+Import them from the package, never from `models.contact` directly — the
+package `__init__` is the single import surface.
+
+## User Scoping
+
+Read scoping lives in `UserScopedQuery.__init__` (`models/base.py`), which
+attaches the current identity to `where_clause` at construction time.
+`Model.query()` is `return cls.__query_class__(cls)`
+(`base/query_mixin.py:135`), so one override covers every terminal method —
+`all`, `one`, `count`, `exists`, `aggregate`, `sum_`, `avg`, `min_`, `max_`,
+`update_all`, `delete_all` — and any added later.
+
+Do **not** override the terminal methods instead. The execution paths are not
+unified: `count` and the numeric aggregates funnel into
+`await self.aggregate()` (`aggregate.py:450`) while `all()` goes through
+`self.to_sql()`. Missing one of those patches raises nothing and silently
+returns another user's rows.
+
+Write scoping lives in `UserOwnedMixin.prepare_save_data`, which the framework
+chains along the MRO (`base/base.py:1074-1081`). It overwrites `user_id` on
+both INSERT and UPDATE, so ownership can never be supplied by a caller.
+
+Note what it does *not* cover: a foreign key such as `contact_point.contact_id`
+is caller-supplied. Rules 9 and 10 in `AGENTS.md` cover that.
+
+Assert the contract in tests by inspecting generated SQL, which needs no
+database:
+
+```python
+with as_user(7):
+    assert '"user_id" = %s' in Contact.query().to_sql()[0]
+```
+
+`Contact.unscoped()` is the management-plane escape hatch. It is never reachable
+from an MCP tool or a business command, and it also bypasses the soft-delete
+filter.
+
+## Forbidden Query Paths
+
+Do not read `cm_contacts`, `cm_contact_points`, `cm_users`, `cm_api_tokens` or
+`cm_api_token_scopes` through `CTEQuery`, `SetOperationQuery` or
+`backend.execute`. They bypass `Model.query()` and are the only route that can
+miss the user filter. Raw SQL does not appear in application code at all: the
+schema is assembled in `schema/`, and no query is written by hand anywhere in
+`src/`.
+
+## Joins
+
+`AsyncJoinQueryMixin` is available, but a join to a second owned table is almost
+certainly wrong here, for two reasons:
+
+1. There is no `distinct()` on a query. `is_distinct` only reaches aggregate
+   function expressions (`backend/expression/core.py:134`,
+   `backend/expression/aggregates.py:44`), so a `JOIN` to a one-to-many child
+   returns one row per child and both `total` and the page are wrong.
+2. The child table would sit in the FROM clause, where the user filter — which
+   only knows the *main* model's `user_id` — has no handle on it.
+
+`Contact.search` resolves matching ids from `cm_contact_points` first and then
+queries contacts with `id in_(...)`. Two statements, both through
+`Model.query()`.
+
+**`in_([])` is a syntax error.** An empty list or tuple renders
+`WHERE "id" IN ()`, which PostgreSQL rejects outright. Any code that builds an
+`in_()` from a query result must short-circuit when the list is empty. This is
+not hypothetical: searching for a term that appears only in a phone number
+produces an empty id list on the common path.
+
+The field proxy's methods are `in_`, `not_in`, `between`, `ilike`, `like`,
+`is_null`, `is_not_null`, `is_true`, `is_false`, plus the comparison operators.
+There is **no** `in_list` and **no** `is_` on a column — `query/range.py`'s
+`in_list` belongs to range queries, and `in_list` / `is_` raise `AttributeError`.
+
+To aggregate a child collection into its parent as extra data, use a
+`DerivedField` with a correlated subquery and `array_agg` — the way `ApiToken`
+presents `scope_list`. A subquery's FROM is closed, so isolation there is a
+property of the SQL shape rather than something to remember.
+
+Two things about that pattern, both found by running it:
+
+- `array_agg` over zero rows returns `NULL`, so the derived value is `None`, not
+  `[]`. Guard at the tool boundary.
+- `json_build_object`'s string keys must be passed as
+  `Literal(dialect, "key", inline_literals=True)`. Passed as bare strings the ORM
+  binds them as parameters, the function is `VARIADIC "any"`, and PostgreSQL
+  fails with `could not determine data type of parameter $1`.
+
+Select derived fields through `find_one(id, derived=True)` or
+`derived=["field_name"]`, never by passing them to `select()` — the class
+attribute is a `DerivedField` descriptor, and `select()` rejects it with
+`TypeError: Column must be str or BaseExpression`.
+
+## JSONB
+
+There is **no containment operator on the field proxy.**  A `Column` exposes
+`as_`, `between`, `cast`, `collate`, `ilike`, `in_`, `is_false`, `is_not_null`,
+`is_not_true`, `is_null`, `is_true`, `like`, `not_in` and the comparison
+operators — no `@>`, no `contains`, no `has_key`.  `json_extract`,
+`json_build_object`, `json_objectagg` and `json_arrayagg` exist as functions, but
+none of them answers "does this array contain this element".
+
+So `cm_contacts.tags` is filtered by casting to text and matching the element
+*with its JSON quotes*:
+
+```python
+needle = json.dumps(tag, ensure_ascii=False)
+q = q.where(cls.c.tags.cast("TEXT").ilike(f"%{needle}%"))
+```
+
+The cast is **required, not a refinement**: PostgreSQL has no `jsonb ~~* unknown`
+operator, so `"tags" ILIKE $1` is an error rather than an imprecise match.  The
+quotes are what make it exact — the text form of a JSONB array is
+`["friend", "work"]`, so `%"friend"%` cannot also match an element called
+`friendship`.  `json.dumps` reproduces the same escaping, so a tag containing a
+quote or backslash still matches exactly.
+
+## Derived fields: `Literal(..., inline_literals=True)`
+
+`json_build_object`'s string arguments are rendered as **bound parameters**, and
+the function is declared `VARIADIC "any"`, so PostgreSQL cannot infer a type for
+them and fails the whole statement with `could not determine data type of
+parameter $1`.  The keys have to be inlined:
+
+```python
+json_build_object(dialect,
+    Literal(dialect, "id", inline_literals=True),    Point.c.id,
+    Literal(dialect, "kind", inline_literals=True),  Point.c.kind)
+```
+
+## Hard delete is not available on a soft-deleting model
+
+`Contact` mixes in `DefaultAsyncSoftDeleteMixin`, and `delete()` is a soft
+delete: it sets `deleted_at`.  There is no hard-delete path in the model layer,
+so `ON DELETE CASCADE` from `cm_contact_points` never fires through the
+application.  The constraint is a safety net for whoever does remove the row
+eventually — an administrator, a retention job.  A test that wants to check the
+constraint has to issue the `DELETE` itself; see `test_live.py`.
+
+## Async Usage
+
+All DB methods are async — always `await`:
+
+```python
+await model.save()
+await Model.find_one(id)
+await Model.find_all()
+await Model.query().where(...).all()
+await Model.query().where(...).count()
+await model.delete()
+```
+
+## Mixins
+
+- `DefaultTimestampMixin` — auto-manages `created_at` and `updated_at`
+- `DefaultAsyncSoftDeleteMixin` — adds `deleted_at`; soft delete only
+- `UserScopedQuery` / `UserOwnedMixin` / `JsonbListMixin` — see `models/base.py`
+- `CompositePKMixin` — for a child table keyed by `(parent_id, scope)`
+
+## Column Reference
+
+Use `Model.c.column_name` for type-safe column references in queries:
+
+```python
+await Contact.query().where(Contact.c.is_favorite.is_(True)).all()
+```
+
+## Pydantic Validation
+
+Models inherit from `pydantic.BaseModel` via `ActiveRecordBase`. Use:
+
+- `@field_validator("field_name")` for per-field validation
+- `@model_validator(mode="after")` for cross-field validation
+- `validate_record()` classmethod for business rules
+
+Validation runs automatically before `save()`.
+
+A `prepare_save_data` hook is the place for anything **derived**, so it cannot
+drift from its source. `name_normalized` and `name_pinyin` are both written
+there, in the same hook that writes `name`, which is why a rename cannot leave a
+stale search column behind.
+
+`_prepare_save_data` (`base/base.py:1076-1082`) walks the **entire** MRO and calls
+`prepare_save_data` on every `IDataPreparationBehavior` subclass, threading each
+return value into the next. Three mixins compose.
+
+Two consequences:
+
+- **Order is the class declaration order.** `Contact(UserOwnedMixin, PinyinMixin,
+  JsonbListMixin, ...)` forces `user_id` first, then computes pinyin, then
+  serialises JSON lists.
+- **Never subclass a mixin.** The loop condition is
+  `issubclass(base, IDataPreparationBehavior)`, so a subclass of a mixin appears
+  twice in the MRO and its hook runs twice. Mix in flat.
+
+On UPDATE the payload holds only dirty fields (`base/base.py:1072`), so a
+`prepare_save_data` that derives from `name` naturally does nothing when `name`
+was not changed. No `is_new` check is needed for that.
+
+## DDL / Schema Setup
+
+Schema creation is **not** exposed in MCP/CLI tools (it would be a privilege
+escalation). Use the standalone script:
+
+```bash
+contact-manager-setup-db
+```
+
+It runs `schema.create_all()`. DDL is hand-written in `schema/`, one module per
+table; `rhosocial-activerecord` no longer renders DDL from a model.
+
+There is no migration path. Every statement is `IF NOT EXISTS`, and a database
+carrying an older shape is not upgraded in place.
+
+Indexes must be standalone `CreateIndexExpression` statements — the formatter
+rejects them inside `CREATE TABLE` with `UnsupportedFeatureError`
+(`dialect/mixins/ddl_table.py:613-620`).
+
+`ON DELETE` follows the nature of the relationship, not a single rule: columns
+pointing at `cm_users` use `RESTRICT` (the row carries its own data, deleting the
+account must not silently destroy it); `cm_contact_points.contact_id` and
+`cm_api_token_scopes.api_token_id` use `CASCADE` (a child collection with no
+independent meaning).
+
+## Column type constraints
+
+`dialect.parse_type()` accepts every type used in `schema/`, verified against
+PostgreSQL 18.6: `TIMESTAMP WITH TIME ZONE`, `DATE`, `SERIAL`, `INTEGER`,
+`BOOLEAN`, `VARCHAR(n)`, `TEXT`, `JSONB`, `CHAR(64)`, `SMALLINT`,
+`NUMERIC(p,s)`. A `DATE` column round-trips to `datetime.date`, so
+`cm_contacts.birthday` is `DATE` and not a `TIMESTAMPTZ` standing in for it.
+
+## Trigram index (recipe, verified, currently unused)
+
+`pg_trgm` is deliberately absent — see `AGENTS.md` for the trigger to add it.
+The recipe below was run end to end and works, so it is recorded rather than
+left to be rediscovered:
+
+```python
+await backend.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")   # the one raw string
+ix = CreateIndexExpression(
+    dialect, "ix_cm_contact_points_value_trgm", CONTACT_POINTS,
+    [RawSQLExpression(dialect, "value gin_trgm_ops")],
+    index_type="gin", if_not_exists=True,
+)
+await backend.execute(*ix.to_sql())
+```
+
+`CreateIndexExpression.columns` accepts `ToSQLProtocol`, not just `str`, which is
+what makes the opclass expressible. The statement also supports
+`where` (partial), `include` and `concurrent`. `schema/_column.py`'s
+`create_index()` helper currently takes only `list[str]` and exposes no
+`index_type`; widening it is part of adding this.
+
+## Backend Configuration
+
+`Model.configure()` is per-class: each call constructs a new backend instance
+and opens its own connection. Configuring several models therefore yields
+several connections, and a transaction opened through one model does not cover
+statements issued through another.
+
+Always go through `db.create_pool()` and `db.connection()`:
+
+```python
+pool = await create_pool()
+async with connection(pool) as backend:
+    await create_all(backend)
+```
+
+The Postgres backend keeps a single connection and its transaction state is
+instance-level, so a nested `backend.transaction()` would commit the enclosing
+unit's work early. `models/user.py` works around this with a `transaction()`
+helper that joins an already-open transaction instead of starting a new one —
+use that helper for any multi-statement model operation. A soft-deleted
+`Contact` plus a delete on its points is exactly such an operation.
+
+## Detecting unique-constraint violations
+
+`schema/_column.py` builds `UNIQUE` columns without a name, so PostgreSQL
+generates names like `cm_users_username_key`. Match on the table name, not on a
+remembered constraint name:
+
+```python
+if "cm_users" in str(exc) and "unique" in str(exc).lower():
+```
+
+`schedule-manager` still carries a dead clause here (`"uq_users_username" in
+str(exc)`) that can never match, because the name it looks for was never
+generated. The only branch doing any work is the `"unique" in str(exc).lower()`
+one. Do not copy that line.
+
+## PostgreSQL Features Used
+
+- `JSONB` for flexible array data (`tags`, and the `point_list` derived field)
+- `TIMESTAMPTZ` for timezone-aware timestamps
+- `ILIKE` for case-insensitive and pinyin search
+- `SERIAL` for auto-increment primary keys (sequences are named after the
+  prefixed table, so they are namespaced too)

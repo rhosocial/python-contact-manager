@@ -1,0 +1,90 @@
+# Local/container deployment: PostgreSQL, a one-shot schema job, and the server.
+#
+#   docker compose up -d --build
+#   docker compose run --rm app contact-manager user open --username alice
+#
+# The `migrate` service exists because CONTACT_AUTO_MIGRATE=0 is baked into the
+# image: replicas boot at the same time, and every one of them issuing CREATE
+# TABLE IF NOT EXISTS against the same tables contends on the same locks.  Schema
+# changes are a deploy step, so it runs here, once, before the server starts.
+#
+# This file provisions its own `postgres` service, which is the right default for
+# local development.  In production contact-manager shares a database with
+# schedule-manager — the `cm_` prefix is what keeps the two sets of tables apart —
+# so drop the `postgres` service and point CONTACT_DB_HOST at that instance.
+# `contact-manager-setup-db` only ever creates or drops `cm_`-prefixed tables
+# (see tables.py), so running both services against one database is safe.
+
+x-db-env: &db-env
+  CONTACT_DB_HOST: ${CONTACT_DB_HOST:-postgres}
+  CONTACT_DB_PORT: "5432"
+  CONTACT_DB_NAME: ${CONTACT_DB_NAME:-contact_manager_db}
+  CONTACT_DB_USER: ${CONTACT_DB_USER:-postgres}
+  CONTACT_DB_PASSWORD: ${CONTACT_DB_PASSWORD:?set CONTACT_DB_PASSWORD in .env}
+
+x-app: &app
+  image: contact-manager:local
+  build:
+    context: .
+  environment:
+    <<: *db-env
+    CONTACT_BIND_HOST: 0.0.0.0
+    CONTACT_BIND_PORT: "8000"
+    # This is the OAuth resource identifier that issued tokens are bound to, so it
+    # must be the URL a client actually dials.  On a real deployment it is the HTTPS
+    # name in front of this container — and it also derives the default Host/Origin
+    # allowlist, so a proxy that rewrites Host needs CONTACT_ALLOWED_HOSTS as well.
+    CONTACT_PUBLIC_URL: ${CONTACT_PUBLIC_URL:-http://localhost:8000}
+    CONTACT_ALLOWED_HOSTS: ${CONTACT_ALLOWED_HOSTS:-}
+    CONTACT_ALLOWED_ORIGINS: ${CONTACT_ALLOWED_ORIGINS:-}
+    CONTACT_LOG_LEVEL: ${CONTACT_LOG_LEVEL:-WARNING}
+    # One worker per core is the throughput ceiling; each one opens its own pool.
+    CONTACT_WORKERS: ${CONTACT_WORKERS:-1}
+    CONTACT_POOL_MIN: ${CONTACT_POOL_MIN:-1}
+    CONTACT_POOL_MAX: ${CONTACT_POOL_MAX:-10}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CONTACT_DB_NAME:-contact_manager_db}
+      POSTGRES_USER: ${CONTACT_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${CONTACT_DB_PASSWORD:?set CONTACT_DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # The server is useless without this, and without -d pg_isready answers
+      # "accepting" during the brief window before the real server is up.
+      test: ["CMD-SHELL", "pg_isready -U ${CONTACT_DB_USER:-postgres} -d ${CONTACT_DB_NAME:-contact_manager_db}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["contact-manager-setup-db"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  app:
+    <<: *app
+    restart: unless-stopped
+    # Published on loopback only.  Anything else needs TLS in front of it: the
+    # bearer token crosses this hop in a header, in clear.
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # Long enough for uvicorn to drain and the lifespan to close the pool, so
+    # in-flight tool calls are not cut off mid-transaction.
+    stop_grace_period: 30s
+
+volumes:
+  pgdata:
