@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -22,7 +23,6 @@ from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnecti
 from rhosocial.activerecord.logging.defaults import get_default_logging_config
 from rhosocial.activerecord.logging.formatter import ActiveRecordFormatter
 
-_ENV_LOADED = False
 
 DB_ENV_VARS = (
     "CONTACT_DB_HOST",
@@ -43,14 +43,20 @@ SERVER_ENV_VARS = (
 )
 
 
+@lru_cache(maxsize=1)
 def _ensure_env_loaded() -> None:
-    global _ENV_LOADED
-    if _ENV_LOADED:
-        return
+    """Load ``.env`` once per process.
+
+    ``lru_cache`` rather than a boolean and a ``global``: a flag is a
+    rebindable module name, so setting it needs ``global`` and the answer to
+    "has this run?" lives in a variable whose value depends on which code path
+    assigned it last.  ``override=False`` throughout -- a variable already in
+    the environment came from the operator, and a file on disk does not get to
+    overrule that.
+    """
     env_path = Path(__file__).resolve().parent.parent.parent / ".env"
     if env_path.exists():
         load_dotenv(env_path, override=False)
-    _ENV_LOADED = True
 
 
 class _QuietOrm(logging.Filter):

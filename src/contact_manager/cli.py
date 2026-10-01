@@ -16,10 +16,11 @@ import json
 import os
 import sys
 from datetime import date
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
+from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
 from .config import configure_logging, get_token
 from .db import close_pool, connection, create_pool
@@ -78,8 +79,10 @@ def _human(data: dict) -> str:
 
 # ── Init ─────────────────────────────────────────────────────────────────────
 
-_CURRENT_ARGS = argparse.Namespace(human=False)
-_POOL = None
+#: Parsed arguments the helpers need before ``_run`` threads them through.  A
+#: mutable container rather than a rebinding module global: `global` exists for
+#: rebinding a name, and this only ever has its attributes set.
+_ARGS = argparse.Namespace(human=False)
 
 #: Management commands provision and revoke credentials, so they cannot require
 #: one — that is circular.  They are authorised by local access instead: whoever
@@ -91,28 +94,27 @@ MANAGEMENT_COMMANDS = frozenset({"user", "token"})
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 
-async def _init() -> None:
-    """Connect, then bind one pooled connection to this task.
+async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
+    """Build the pool, configure logging, and read the token.
 
-    The pool has to exist before the connection can be acquired, and it is
-    stored on the module because ``_run`` needs it again to close.
+    Returns the pool rather than storing it, so closing it has exactly one
+    owner: ``_run``.
     """
-    global _POOL
     try:
-        _POOL = await create_pool()
+        pool = await create_pool()
         configure_logging()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
-        return
+        return None
 
-    if _CURRENT_ARGS.command in MANAGEMENT_COMMANDS:
-        return
+    if args.command in MANAGEMENT_COMMANDS:
+        return pool
 
     try:
-        token = getattr(_CURRENT_ARGS, "token", None) or get_token()
+        token = getattr(args, "token", None) or get_token()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
-        return
+        return None
     if not token:
         _err(
             "UNAUTHENTICATED",
@@ -120,21 +122,34 @@ async def _init() -> None:
             "CONTACT_TOKEN_FILE (see .env.example).",
             EXIT_UNAUTHENTICATED,
         )
+        return None
+    return pool
+
+
+async def _authenticate(token: str) -> bool:
+    """Bind the CLI identity, inside a connection scope.
+
+    A query like any other, and the caller has already opened a scope for it.
+    Calling ``User.authenticate`` before entering one is what forced the
+    process-wide fallback backend that leaked a connection whenever the pool
+    was replaced.
+    """
     try:
         user = await User.authenticate(token)
     except Unauthenticated as e:
         _err("UNAUTHENTICATED", str(e), EXIT_UNAUTHENTICATED)
-        return
+        return False
     except AccountClosed as e:
         _err("FORBIDDEN", str(e), EXIT_FORBIDDEN)
-        return
+        return False
     set_cli_user(user.id, token)
+    return True
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _parse_date(s: Optional[str]) -> Optional[date]:
+def _parse_date(s: str | None) -> date | None:
     if s is None:
         return None
     try:
@@ -143,13 +158,13 @@ def _parse_date(s: Optional[str]) -> Optional[date]:
         _err("INVALID_INPUT", f"Invalid date '{s}': {e}", EXIT_ARGS)
 
 
-def _parse_tags(raw: Optional[str]) -> Optional[list]:
+def _parse_tags(raw: str | None) -> list | None:
     if raw is None:
         return None
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
-async def _find_contact(contact_id: int) -> Optional[Contact]:
+async def _find_contact(contact_id: int) -> Contact | None:
     """Load one of the caller's contacts, or ``None``.
 
     ``Contact.find_one`` is user-scoped, so another user's id reads as
@@ -160,7 +175,7 @@ async def _find_contact(contact_id: int) -> Optional[Contact]:
 
 
 def _emit(data: dict) -> None:
-    if getattr(_CURRENT_ARGS, "human", False):
+    if getattr(_ARGS, "human", False):
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -337,7 +352,7 @@ async def _cmd_search(args: argparse.Namespace) -> None:
     })
 
 
-def _tri_state(raw: Optional[str]) -> Optional[bool]:
+def _tri_state(raw: str | None) -> bool | None:
     """``--favorite``/``--non-favorite`` to ``True``/``False``/``None``.
 
     A plain ``store_true`` cannot express "only favourites" *and* "only
@@ -499,7 +514,7 @@ async def _cmd_token_list(args: argparse.Namespace) -> None:
     _emit({"items": items, "total": len(items)})
 
 
-def _split_scopes(raw: Optional[str]) -> Optional[list]:
+def _split_scopes(raw: str | None) -> list | None:
     return [s.strip() for s in raw.split(",") if s.strip()] if raw else None
 
 
@@ -548,7 +563,7 @@ def _contact_dict(contact: Contact, points=None) -> dict:
     return data
 
 
-async def _resolve_contact_card(contact_id: int) -> tuple[dict, Optional[dict]]:
+async def _resolve_contact_card(contact_id: int) -> tuple[dict, dict | None]:
     """Contact plus its points, grouped by kind, in one payload."""
     card = await Contact.find_one(contact_id, derived=True)
     if card is None:
@@ -935,16 +950,25 @@ async def _run(args: argparse.Namespace) -> None:
                 EXIT_ARGS,
             )
 
-    global _CURRENT_ARGS
-    _CURRENT_ARGS = args
-    await _init()
+    _ARGS.__dict__.update(vars(args))
+    pool = await _init(args)
+    if pool is None:
+        return
     try:
         # One connection for the whole command: every model resolves to it, and
         # the command's transactions all live inside this scope.
-        async with connection(_POOL):
+        async with connection(pool):
+            if args.command not in MANAGEMENT_COMMANDS:
+                try:
+                    token = getattr(args, "token", None) or get_token()
+                except DatabaseError as e:
+                    _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
+                    return
+                if not await _authenticate(token):
+                    return
             await args.func(args)
     finally:
-        await close_pool(_POOL)
+        await close_pool(pool)
 
 
 def main() -> None:

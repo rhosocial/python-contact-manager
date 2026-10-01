@@ -44,6 +44,11 @@ def _run(args, token=None, extra_env=None):
         text=True,
         env=env,
         cwd=ROOT,
+        # Generous, and measured rather than guessed: importing the CLI's
+        # dependency tree costs about 12s in this environment -- 1177 modules,
+        # and it is not the filesystem, since the same import from tmpfs is no
+        # faster.  A test that drives several commands pays it each time.
+        timeout=180,
     )
     try:
         payload = json.loads(proc.stdout)

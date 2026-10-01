@@ -20,6 +20,7 @@ without creating a cycle.
 from __future__ import annotations
 
 from contextvars import ContextVar, Token
+from functools import lru_cache
 from typing import Callable, Optional
 
 from .errors import Unauthenticated
@@ -38,17 +39,26 @@ _cli_token: ContextVar[str | None] = ContextVar("contact_cli_token", default=Non
 #:
 #: Cached rather than imported per call, because the function is on the hot path
 #: of every query.
-_access_token_lookup: Optional[Callable[[], object]] = None
+@lru_cache(maxsize=1)
+def _access_token_lookup() -> Callable[[], object]:
+    """The SDK's token reader, imported once.
+
+    ``lru_cache`` rather than a module-level name: caching the *lookup* and
+    calling it on every use means the value stays request-scoped, and a
+    rebindable module global would need ``global`` to hold something that is
+    set exactly once.
+
+    Cached rather than imported per call because the import sits on the hot
+    path of every query.
+    """
+    from mcp.server.auth.middleware.auth_context import get_access_token
+
+    return get_access_token
 
 
 def _sdk_access_token() -> object:
     """The SDK's request-scoped access token, or ``None`` outside a request."""
-    global _access_token_lookup
-    if _access_token_lookup is None:
-        from mcp.server.auth.middleware.auth_context import get_access_token
-
-        _access_token_lookup = get_access_token
-    return _access_token_lookup()
+    return _access_token_lookup()()
 
 
 def set_cli_user(user_id: int, token: str) -> Token:
