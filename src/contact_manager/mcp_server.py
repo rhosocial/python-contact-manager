@@ -29,12 +29,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .auth import (
     TOOL_SCOPES,
-    TokenTableVerifier,
     clear_resolved,
     parse_bearer,
     publish_resolved,
 )
 from .config import configure_logging, get_server_config
+from .credentials import SdkTokenVerifier
 from .db import close_pool, connection, create_pool
 from .errors import ContactManagerError
 from .identity import current_user_id
@@ -472,7 +472,7 @@ def build_server() -> MCPServer:
         ),
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
-        token_verifier=TokenTableVerifier(),
+        token_verifier=SdkTokenVerifier(),
         auth=AuthSettings(
             issuer_url=server_config.public_url,
             resource_server_url=server_config.public_url,

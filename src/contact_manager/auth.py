@@ -15,13 +15,9 @@ Two distinct jobs, kept apart on purpose:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from contextvars import ContextVar, Token
-from typing import Mapping, Optional, Tuple
 
-from mcp.server.auth.provider import AccessToken, TokenVerifier
-
-from .errors import ContactManagerError
-from .models import User
 from .models.user import READ, WRITE
 
 log = logging.getLogger(__name__)
@@ -50,7 +46,7 @@ TOOL_SCOPES: Mapping[str, str] = {
 }
 
 
-def parse_bearer(header: Optional[str]) -> Optional[str]:
+def parse_bearer(header: str | None) -> str | None:
     """Extract the credential from an ``Authorization: Bearer`` header."""
     if not header:
         return None
@@ -72,7 +68,7 @@ def parse_bearer(header: Optional[str]) -> Optional[str]:
 #: revocation and expiry semantics are unchanged.  The key is the presented
 #: token, so a request presenting a different credential can never pick up
 #: someone else's resolution.
-_resolved: ContextVar[Optional[Tuple[str, object]]] = ContextVar(
+_resolved: ContextVar[tuple[str, object] | None] = ContextVar(
     "contact_manager_resolved_token", default=None
 )
 
@@ -114,39 +110,3 @@ def _constant_time_equals(a: str, b: str) -> bool:
     import hmac
 
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
-
-
-class TokenTableVerifier(TokenVerifier):
-    """Resolves a bearer token against the ``cm_api_tokens`` table."""
-
-    async def verify_token(self, token: str) -> Optional[AccessToken]:
-        record = take_resolved(token)
-        if record is None:
-            try:
-                record = await User.resolve_token(token)
-            except ContactManagerError:
-                return None
-            except Exception as exc:  # noqa: BLE001
-                # The lookup could not be *completed* — no backend configured,
-                # database unreachable, pool exhausted.  This is not the same as
-                # the token being bad, but this method cannot express the
-                # difference: its only two answers are "here is the credential"
-                # and "no credential", and the SDK turns the second into a 401.
-                #
-                # Letting the exception propagate instead would surface an
-                # infrastructure outage as an unhandled 500 on every request,
-                # and the caller would have no way to tell it apart from a
-                # credential problem.  Logging it keeps the diagnosis available
-                # to the operator while the client gets a well-formed answer.
-                #
-                # Fail-closed: an unresolvable token grants nothing.
-                log.warning("token verification failed: %s", exc)
-                return None
-        return AccessToken(
-            token=token,
-            client_id=CLIENT_ID,
-            # ARRAY_AGG over zero rows is NULL, not an empty list.
-            scopes=list(record.scope_list or ()),
-            expires_at=record.expires_at,
-            subject=str(record.user_id),
-        )
