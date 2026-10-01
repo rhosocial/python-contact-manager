@@ -287,12 +287,12 @@ async def test_without_a_pool_the_gate_defers_entirely():
     async def receive():
         return {"type": "http.request", "body": raw, "more_body": False}
 
-    saved = mcp_server._POOL
-    mcp_server._POOL = None
+    saved = mcp_server.STATE.pool
+    mcp_server.STATE.pool = None
     try:
         await build_asgi_app()(_scope("POST", MCP_PATH, raw, "cm_x"), receive, capture)
     finally:
-        mcp_server._POOL = saved
+        mcp_server.STATE.pool = saved
     # The SDK answers, and it answers 401 because the credential is unknown.
     assert capture.status in (401, 403, 500)
     assert capture.status != 413
