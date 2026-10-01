@@ -19,7 +19,7 @@ import os
 import sys
 from contextlib import AsyncExitStack
 from datetime import date
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
@@ -58,7 +58,28 @@ DRAIN_CEILING_BYTES = 4 * 1024 * 1024
 
 log = logging.getLogger(__name__)
 
-_POOL = None
+class _ProcessState:
+    """Holds the process's connection pool, set by the lifespan.
+
+    The ASGI wrapper and the middleware are both constructed *before* the
+    lifespan runs, so neither can take the pool as a constructor argument. A
+    module-level ``_POOL`` with a ``global`` is the other way to solve that, and
+    it hides two things: which object owns the pool, and that a reader may see
+    it as ``None`` before the lifespan has run. Naming the holder makes both
+    explicit at every read.
+
+    The alternative -- reading the pool off the ``MCPServer`` -- does not work
+    either, because the wrapper is built by ``build_asgi_app`` and the server by
+    ``build_server``, and neither holds a reference to the other.
+    """
+
+    __slots__ = ("pool",)
+
+    def __init__(self) -> None:
+        self.pool: Any = None
+
+
+STATE = _ProcessState()
 
 
 def auto_migrate() -> bool:
@@ -77,8 +98,7 @@ def worker_count() -> int:
 
 async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
     configure_logging()
-    global _POOL
-    _POOL = await create_pool()
+    STATE.pool = await create_pool()
     try:
         if not auto_migrate():
             # Several instances booting at once would otherwise all issue
@@ -86,11 +106,11 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
             # changes belong in `contact-manager-setup-db` as a deploy step.
             log.info("skipping schema check (CONTACT_AUTO_MIGRATE is off)")
         else:
-            async with connection(_POOL) as backend:
+            async with connection(STATE.pool) as backend:
                 await create_all(backend)
         yield {}
     finally:
-        await close_pool(_POOL)
+        await close_pool(STATE.pool)
 
 
 class _ScopeEnforcement:
@@ -133,12 +153,12 @@ class _ScopeEnforcement:
             return
 
         if scope.get("method") == "GET" and path == HEALTH_PATH:
-            await self._send_health(_POOL, send)
+            await self._send_health(STATE.pool, send)
             return
 
         # The pool is created in the lifespan, which runs after this wrapper is
         # built, so it is read per request rather than captured.
-        pool = _POOL
+        pool = STATE.pool
         if scope.get("method") != "POST" or path != MCP_PATH or pool is None:
             await self.app(scope, receive, send)
             return
@@ -446,9 +466,9 @@ class _PooledConnectionMiddleware(ServerMiddleware):
     """
 
     async def __call__(self, ctx, call_next):
-        if _POOL is None:
+        if STATE.pool is None:
             return await call_next(ctx)
-        async with connection(_POOL):
+        async with connection(STATE.pool):
             return await call_next(ctx)
 
 
