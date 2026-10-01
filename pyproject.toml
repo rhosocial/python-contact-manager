@@ -20,8 +20,8 @@ dependencies = [
     # stored in `contacts.name_pinyin`, so search stays a plain ILIKE.
     # See .claude/plan/2026-09-30/contact-manager.md section 4.
     "pypinyin>=0.51",
-    "rhosocial-activerecord>=1.0.0.dev0,<2.0.0",
-    "rhosocial-activerecord-postgres>=1.0.0.dev0,<2.0.0",
+    "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
+    "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
     "uvicorn>=0.30",
 ]
 

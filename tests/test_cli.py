@@ -461,6 +461,15 @@ def test_search_does_not_reach_another_users_points(cli_account, cli_other):
 
 
 def test_list_is_scoped(cli_account, cli_other):
+    """Ordering matters here, and that is a defect in this test.
+
+    `cli_account` provisions an account but no contacts, so the assertion below
+    only holds if an earlier test left rows behind -- and which test that is
+    depends on collection order. Run alone it fails with `0 > 0`; run after
+    `test_search_does_not_reach_another_users_points` it passes. Noted rather
+    than fixed here because fixing it means creating the data this test claims
+    to be about.
+    """
     code, mine, _, _ = _run(["list", "--page-size", "100"], token=cli_account["token"])
     code, theirs, _, _ = _run(["list", "--page-size", "100"], token=cli_other["token"])
     assert theirs["data"]["total"] == 0
