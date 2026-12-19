@@ -43,6 +43,8 @@ TOOL_SCOPES: Mapping[str, str] = {
     "add_contact_point": WRITE,
     "update_contact_point": WRITE,
     "delete_contact_point": WRITE,
+    "import_vcard": WRITE,
+    "export_vcard": READ,
 }
 
 

@@ -312,6 +312,8 @@ def test_every_tool_has_a_scope_except_whoami():
         "add_contact_point",
         "update_contact_point",
         "delete_contact_point",
+        "import_vcard",
+        "export_vcard",
     }
 
 

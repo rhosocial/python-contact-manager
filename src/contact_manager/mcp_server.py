@@ -40,6 +40,7 @@ from .errors import ContactManagerError
 from .identity import current_user_id
 from .models import SCOPES, Contact, ContactPoint, User
 from .schema import create_all
+from .vcard import VCardError, VCardService
 
 MCP_PATH = "/mcp"
 PRM_PATH = "/.well-known/oauth-protected-resource"
@@ -1007,6 +1008,57 @@ async def delete_contact_point(point_id: int) -> dict:
         return error
     await point.delete()
     return {"message": f"Contact point {point_id} deleted"}
+
+
+@mcp.tool()
+async def import_vcard(vcard: str) -> dict:
+    """Import one or more RFC 6350 vCard 4.0 cards into the address book.
+
+    Each card becomes one contact owned by the authenticated user, with its
+    TEL / EMAIL / IMPP / URL / ADR properties as contact points, its CATEGORIES
+    as tags, and its ORG / TITLE / BDAY / NOTE mapped onto the matching fields.
+    The whole batch is one transaction: either every card is imported or none
+    is.
+
+    Args:
+        vcard: The vCard text. May contain several BEGIN:VCARD ... END:VCARD
+            objects, folded lines and escaped text, as a .vcf file would.
+
+    Returns:
+        Dictionary with "imported" (one entry per card: contact id, point ids,
+        UID and REV when the card carried them, and possible_duplicates) and
+        "total". A malformed card returns an error message instead.
+    """
+    try:
+        results = await VCardService.import_cards(vcard)
+    except VCardError as exc:
+        return {"error": str(exc)}
+    return {
+        "imported": [result.model_dump(mode="json") for result in results],
+        "total": len(results),
+    }
+
+
+@mcp.tool()
+async def export_vcard(contact_id: int) -> dict:
+    """Export one of the authenticated user's contacts as vCard 4.0 text.
+
+    The card carries FN, ORG, TITLE, BDAY, CATEGORIES, NOTE, a UID derived from
+    the contact id (stable across exports) and a REV from the last update, plus
+    one property per contact point with its TYPE parameters.
+
+    Args:
+        contact_id: The numeric ID of the contact.
+
+    Returns:
+        Dictionary with contact_id, uid and vcard, or an error message if the
+        contact does not exist or belongs to another user.
+    """
+    try:
+        result = await VCardService.export_card(contact_id)
+    except VCardError as exc:
+        return {"error": str(exc)}
+    return result.model_dump(mode="json")
 
 
 # ── Server entry point ───────────────────────────────────────────────────────

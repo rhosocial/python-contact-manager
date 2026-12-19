@@ -16,6 +16,7 @@ import json
 import os
 import sys
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -40,6 +41,7 @@ from .models import (
     ContactPoint,
     User,
 )
+from .vcard import VCardError, VCardService
 
 # ── Exit codes ───────────────────────────────────────────────────────────────
 
@@ -438,6 +440,78 @@ async def _cmd_point_delete(args: argparse.Namespace) -> None:
     _ok({"deleted": {"id": args.id}})
 
 
+# ── vCard commands ───────────────────────────────────────────────────────────
+
+
+class _VCardFile:
+    """Short blocking file IO, moved off the event loop by the commands.
+
+    The command handlers are async, so reading or writing a file inline would
+    block the loop.  Harmless in a one-shot CLI, but the same handlers are
+    driven from tests, and the blocking call does not belong on the loop.
+    """
+
+    @staticmethod
+    def read(path: str) -> str:
+        return Path(path).read_text(encoding="utf-8")
+
+    @staticmethod
+    def write(path: str, text: str) -> None:
+        # newline="" keeps Python from turning the vCard's CRLF into CRCRLF on
+        # Windows; the CRLF is the wire format, not a local line ending.
+        with Path(path).open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+
+
+def _exit_for(code: str) -> int:
+    return EXIT_NOT_FOUND if code == VCardError.NOT_FOUND else EXIT_VALIDATION
+
+
+async def _cmd_vcard_import(args: argparse.Namespace) -> None:
+    if args.file:
+        try:
+            text = await asyncio.to_thread(_VCardFile.read, args.file)
+        except OSError as exc:
+            _err("INVALID_INPUT", f"cannot read {args.file}: {exc}", EXIT_ARGS)
+            return
+    else:
+        text = args.text
+    try:
+        results = await VCardService.import_cards(text)
+    except VCardError as exc:
+        _err(exc.code, str(exc), _exit_for(exc.code))
+        return
+    _emit(
+        {
+            "imported": [result.model_dump(mode="json") for result in results],
+            "total": len(results),
+        }
+    )
+
+
+async def _cmd_vcard_export(args: argparse.Namespace) -> None:
+    try:
+        result = await VCardService.export_card(args.id)
+    except VCardError as exc:
+        _err(exc.code, str(exc), _exit_for(exc.code))
+        return
+    if args.out:
+        try:
+            await asyncio.to_thread(_VCardFile.write, args.out, result.vcard)
+        except OSError as exc:
+            _err("INVALID_INPUT", f"cannot write {args.out}: {exc}", EXIT_ARGS)
+            return
+        _emit(
+            {
+                "contact_id": result.contact_id,
+                "uid": result.uid,
+                "path": str(args.out),
+            }
+        )
+        return
+    _emit(result.model_dump(mode="json"))
+
+
 # ── Management commands ──────────────────────────────────────────────────────
 
 
@@ -744,6 +818,41 @@ def _describe() -> None:
                 "params": {"id": {"type": "integer", "required": True, "description": "Contact point ID"}},
                 "examples": ["contact-manager point delete --id 5"],
             },
+            "vcard import": {
+                "description": (
+                    "Import RFC 6350 vCard 4.0 cards. Each card becomes one contact "
+                    "with its TEL/EMAIL/IMPP/URL/ADR as points, CATEGORIES as tags, "
+                    "and ORG/TITLE/BDAY/NOTE mapped. The batch is one transaction."
+                ),
+                "params": {
+                    "file": {
+                        "type": "string",
+                        "required": False,
+                        "description": "Read a .vcf file (UTF-8); exactly one of file/text",
+                    },
+                    "text": {
+                        "type": "string",
+                        "required": False,
+                        "description": "The vCard text itself",
+                    },
+                },
+                "examples": [
+                    "contact-manager vcard import --file alice.vcf",
+                    "contact-manager vcard import --text \"BEGIN:VCARD...END:VCARD\"",
+                ],
+            },
+            "vcard export": {
+                "description": "Export one contact as vCard 4.0 text (CRLF, folded at 75 octets)",
+                "params": {
+                    "id": {"type": "integer", "required": True, "description": "Contact ID"},
+                    "out": {
+                        "type": "string",
+                        "required": False,
+                        "description": "Write the vCard to this file instead of returning it",
+                    },
+                },
+                "examples": ["contact-manager vcard export --id 1 --out alice.vcf"],
+            },
             "user open": {
                 "description": "Management: create an account and issue its first token. Prints the plaintext token once.",
                 "params": {
@@ -894,6 +1003,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pdel.add_argument("--id", type=int, required=True, help="Contact point ID")
     p_pdel.set_defaults(func=_cmd_point_delete)
 
+    p_vcard = sub.add_parser("vcard", help="vCard 4.0 import and export")
+    vcard_sub = p_vcard.add_subparsers(dest="vcard_command")
+
+    p_vimport = vcard_sub.add_parser("import", help="Import one or more vCard cards")
+    source = p_vimport.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", help="Read a .vcf file (UTF-8)")
+    source.add_argument("--text", help="The vCard text itself")
+    p_vimport.set_defaults(func=_cmd_vcard_import)
+
+    p_vexport = vcard_sub.add_parser("export", help="Export one contact as vCard 4.0")
+    p_vexport.add_argument("--id", type=int, required=True, help="Contact ID")
+    p_vexport.add_argument("--out", help="Write the vCard to this file instead of returning it")
+    p_vexport.set_defaults(func=_cmd_vcard_export)
+
     p_user = sub.add_parser("user", help="Management: account lifecycle")
     user_sub = p_user.add_subparsers(dest="user_command")
 
@@ -940,7 +1063,12 @@ async def _run(args: argparse.Namespace) -> None:
     # answering "unauthenticated" for it would send the caller looking for a
     # credential problem that does not exist.  The management commands get this
     # for free anyway — they never require a token.
-    groups = {"user": "user_command", "token": "token_command", "point": "point_command"}
+    groups = {
+        "user": "user_command",
+        "token": "token_command",
+        "point": "point_command",
+        "vcard": "vcard_command",
+    }
     if args.command in groups:
         attr = groups[args.command]
         if not getattr(args, attr, None):

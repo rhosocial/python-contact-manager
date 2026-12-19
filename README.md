@@ -140,14 +140,37 @@ scope）：
 | `add_contact_point` | `contacts:write` | |
 | `update_contact_point` | `contacts:write` | |
 | `delete_contact_point` | `contacts:write` | 硬删除 |
+| `import_vcard` | `contacts:write` | 导入 vCard 4.0（可多张，整批一个事务） |
+| `export_vcard` | `contacts:read` | 导出为 vCard 4.0 文本 |
 
 CLI 业务命令：`whoami` / `create` / `get` / `card` / `update` / `delete` / `list` /
-`search` / `point add|list|update|delete`。
+`search` / `point add|list|update|delete` / `vcard import|export`。
 管理命令 `user open|close`、`token issue|revoke|list` 只走 CLI，**绝不上网络**——
 它们用来签发与吊销凭据，要求令牌是循环依赖，凭本地访问授权。
 
 `get_contact_card` 与 `create_contact` 的内联联系方式是刻意设计：让 LLM 建立一个
 联系人只调一次工具，而不是「建联系人 → 加手机 → 加邮箱」三次。
+
+## vCard 4.0 互操作（RFC 6350）
+
+`vcard import` / `vcard export`（MCP 对应 `import_vcard` / `export_vcard`）在现有
+`Contact` / `ContactPoint` 模型与 vCard 文本之间转换：
+
+| vCard | 落点 |
+|---|---|
+| `FN` | `Contact.name`（必需） |
+| `N`（姓/名/中间名/前缀/后缀） | 解析为结构化值；没有 `FN` 时用它合成姓名 |
+| `TEL` / `EMAIL` / `IMPP` / `URL` | `ContactPoint`，一行一个值；`TYPE` 参数存 `label`，`PREF` 决定 `is_primary` |
+| `ADR`（邮箱/扩展/街道/城市/省/邮编/国家） | `kind=address` 的 `ContactPoint`；结构化值原样保存在 `value` 中 |
+| `CATEGORIES` | `Contact.tags` |
+| `ORG` / `TITLE` / `BDAY` / `NOTE` | `company`+`department` / `title` / `birthday` / `note` |
+| `UID` / `REV` | 导入时回报，导出时生成（UID 由联系人 id 派生，稳定） |
+
+编解码规则：文本转义（`\` `;` `,` 换行）、参数引号与 RFC 6868 caret、按 75 字节折行
+（不切断 UTF-8 多字节字符）、CRLF 输出、接受 LF 输入。只接受 `VERSION:4.0`。
+
+> 模型没有存放 N 各分量、UID、REV 的列：导入会解析它们，导出只写 `FN`（调用方显式
+> 传入结构化姓名时也写 `N`）。加列是 schema 决策，不在这一层做。
 
 ## 测试
 
@@ -157,6 +180,7 @@ CLI 业务命令：`whoami` / `create` / `get` / `card` / `update` / `delete` / 
 | `test_scopes.py` | 否 | 33 | 按工具的 ASGI 级授权门、PRM、健康检查 |
 | `test_live.py` | 是 | 50 | 账户、凭据、CRUD、联系方式、搜索、隔离矩阵 |
 | `test_cli.py` | 是 | 29 | 真实子进程：信封、退出码、跨用户拒绝 |
+| `test_vcard.py` | 否 | 69 | vCard 编解码：转义、折行、结构化 N/ADR、映射与往返 |
 
 ```bash
 pytest tests/ -v
@@ -184,6 +208,7 @@ src/contact_manager/
 ├── auth.py         # SDK TokenVerifier 薄适配器 + TOOL_SCOPES
 ├── models/         # base.py / user.py / token.py / contact.py / contact_point.py
 ├── schema/         # _column.py / users.py / tokens.py / contacts.py / contact_points.py
+├── vcard/          # RFC 6350 互操作：text.py / property.py / card.py / values.py / mapping.py / service.py
 ├── mcp_server.py   # Streamable HTTP
 ├── cli.py          # CLI 入口
 └── setup_db.py     # 建表

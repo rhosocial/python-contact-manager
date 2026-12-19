@@ -552,3 +552,87 @@ async def test_every_kind_survives_a_round_trip(tables, account, kind):
     await point.save()
     stored = await ContactPoint.find_one(point.id)
     assert stored.kind == kind
+
+
+# ── vCard import / export ────────────────────────────────────────────────────
+
+
+CARD = (
+    "BEGIN:VCARD\r\n"
+    "VERSION:4.0\r\n"
+    "FN:张三\r\n"
+    "N:张;三;;;\r\n"
+    "ORG:Acme;研发部\r\n"
+    "TITLE:工程师\r\n"
+    "BDAY:19900517\r\n"
+    "NOTE:会议认识\\, 北京\r\n"
+    "TEL;TYPE=cell:13800000000\r\n"
+    "EMAIL;TYPE=work:zhangsan@example.com\r\n"
+    "CATEGORIES:朋友,同事\r\n"
+    "UID:urn:uuid:1234\r\n"
+    "REV:20261220T120000Z\r\n"
+    "END:VCARD\r\n"
+)
+
+
+async def test_vcard_import_creates_contact_and_points(tables, account):
+    from contact_manager.vcard import VCardService
+
+    results = await VCardService.import_cards(CARD)
+    assert len(results) == 1
+    assert results[0].uid == "urn:uuid:1234"
+
+    contact = await Contact.find_one(results[0].contact_id)
+    assert contact.name == "张三"
+    assert contact.company == "Acme"
+    assert contact.department == "研发部"
+    assert contact.title == "工程师"
+    assert contact.tags == ["朋友", "同事"]
+    assert contact.note == "会议认识, 北京"
+
+    points = await ContactPoint.for_contact(contact.id)
+    assert sorted((p.kind, p.value) for p in points) == [
+        ("email", "zhangsan@example.com"),
+        ("mobile", "13800000000"),
+    ]
+
+
+async def test_vcard_export_round_trips_through_import(tables, account):
+    from contact_manager.vcard import VCardService
+
+    contact = Contact(name="Alice Wang", company="Acme", tags=["friend"])
+    await contact.save()
+    await ContactPoint(
+        contact_id=contact.id, kind="mobile", value="+1-555-0100", label="work"
+    ).save()
+
+    exported = await VCardService.export_card(contact.id)
+    assert "FN:Alice Wang" in exported.vcard
+    assert exported.uid.startswith("urn:uuid:")
+
+    imported = await VCardService.import_cards(exported.vcard)
+    copy = await Contact.find_one(imported[0].contact_id)
+    assert copy.name == "Alice Wang"
+    assert copy.company == "Acme"
+    assert copy.tags == ["friend"]
+    points = await ContactPoint.for_contact(copy.id)
+    assert [(p.kind, p.value, p.label) for p in points] == [
+        ("mobile", "+1-555-0100", "work")
+    ]
+
+
+async def test_vcard_export_cannot_reach_another_users_contact(
+    tables, account, second_account, as_user
+):
+    from contact_manager.vcard import VCardError, VCardService
+
+    first, _ = account
+    second, _ = second_account
+    with as_user(first.id):
+        results = await VCardService.import_cards(CARD)
+        contact_id = results[0].contact_id
+    with as_user(second.id):
+        with pytest.raises(VCardError) as excinfo:
+            await VCardService.export_card(contact_id)
+        assert excinfo.value.code == VCardError.NOT_FOUND
+

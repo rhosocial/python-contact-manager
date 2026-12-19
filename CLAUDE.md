@@ -33,6 +33,7 @@ src/contact_manager/
 │   ├── _column.py  # column() / create_index() helpers
 │   ├── users.py  tokens.py  contacts.py  contact_points.py
 │   └── __init__.py # create_all() / drop_all()
+├── vcard/          # RFC 6350 import/export: text codec, property/card, mapper, service
 ├── mcp_server.py   # Streamable HTTP MCP server
 ├── cli.py          # CLI entry point
 └── setup_db.py     # schema bootstrap
