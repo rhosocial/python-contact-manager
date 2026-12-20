@@ -18,6 +18,7 @@ from .contact import MAX_PAGE_SIZE, SORTABLE_FIELDS, Contact
 from .contact_point import MAX_VALUE_LENGTH, POINT_KINDS, ContactPoint
 from .token import ApiToken, ApiTokenScope, generate_token, hash_token
 from .user import (
+    APP_ID,
     DEFAULT_SCOPES,
     READ,
     SCOPES,
@@ -36,6 +37,7 @@ from .user import (
 MODELS = (Contact, ContactPoint, User, ApiToken, ApiTokenScope)
 
 __all__ = [
+    "APP_ID",
     "DEFAULT_SCOPES",
     "MAX_PAGE_SIZE",
     "MAX_VALUE_LENGTH",

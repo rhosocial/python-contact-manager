@@ -185,7 +185,7 @@ def test_open_account_prints_the_token_once():
     assert code == 0, err
     token = payload["data"]["token"]
     assert token.startswith("cm_")
-    assert sorted(payload["data"]["scopes"]) == ["contacts:read", "contacts:write"]
+    assert sorted(payload["data"]["scopes"]) == ["contact.contacts:read", "contact.contacts:write"]
 
     # The plaintext is not recoverable from the database afterwards.
     code2, payload2, _, err2 = _run(["token", "list", "--id", str(payload["data"]["user_id"])])

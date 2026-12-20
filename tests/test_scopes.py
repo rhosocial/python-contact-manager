@@ -11,14 +11,24 @@ JSON-RPC error under a 200 and the client would report a protocol failure.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager, contextmanager
 
 import pytest
 
 from contact_manager.auth import TOOL_SCOPES
-from contact_manager.mcp_server import PRM_PATH, MCP_PATH, build_asgi_app
+from contact_manager.manifest import AgentAppManifest, AppManifest
+from contact_manager.mcp_server import (
+    HEALTH_PATH,
+    LIVE_PATH,
+    MANIFEST_PATH,
+    MCP_PATH,
+    PRM_PATH,
+    READY_PATH,
+    build_asgi_app,
+)
 
-READ = "contacts:read"
-WRITE = "contacts:write"
+READ = "contact.contacts:read"
+WRITE = "contact.contacts:write"
 
 TOOLS = sorted(set(TOOL_SCOPES) | {"whoami"})
 
@@ -224,17 +234,110 @@ async def test_protected_resource_metadata_lists_the_full_vocabulary():
     assert body["bearer_methods_supported"] == ["header"]
 
 
-async def test_healthz_needs_no_token():
-    """``503`` without a pool is the normal answer while the process is starting;
-    it must not be a 401."""
+async def _get(path: str):
+    """Drive one unauthenticated GET through the ASGI app."""
     capture = _Capture()
 
     async def receive():  # pragma: no cover - never called
         return {"type": "http.disconnect"}
 
-    await build_asgi_app()(_scope("GET", "/healthz"), receive, capture)
-    assert capture.status in (200, 503)
-    assert capture.json()["status"] in ("ok", "unavailable")
+    await build_asgi_app()(_scope("GET", path), receive, capture)
+    return capture
+
+
+class _PingBackend:
+    """The one backend method the readiness probe uses."""
+
+    def __init__(self, healthy: bool) -> None:
+        self._healthy = healthy
+
+    async def ping(self) -> bool:
+        if not self._healthy:
+            raise RuntimeError("database is gone")
+        return True
+
+
+class _PingPool:
+    """A pool stand-in: readiness must not need a real PostgreSQL."""
+
+    def __init__(self, healthy: bool = True) -> None:
+        self._healthy = healthy
+
+    @asynccontextmanager
+    async def connection(self):
+        yield _PingBackend(self._healthy)
+
+
+class _ExplodingPool:
+    """Any use of the pool fails loudly -- that is the point for ``/livez``."""
+
+    def connection(self):
+        raise AssertionError("/livez must not touch the database")
+
+
+@contextmanager
+def _pool(value):
+    """Swap the process pool for one request, then restore it."""
+    from contact_manager import mcp_server
+
+    saved = mcp_server.STATE.pool
+    mcp_server.STATE.pool = value
+    try:
+        yield
+    finally:
+        mcp_server.STATE.pool = saved
+
+
+async def test_manifest_needs_no_token_and_matches_the_contract():
+    """The management plane holds no user credential, so this GET is anonymous;
+    the document it reads has to validate against the platform contract."""
+    capture = await _get(MANIFEST_PATH)
+    assert capture.status == 200
+    document = AppManifest.model_validate(capture.json())
+    assert document.app_id == "contact"
+    assert document.default_language in document.languages
+    assert {permission.name for permission in document.permissions} == {READ, WRITE}
+    assert all(
+        permission.name.startswith("contact.") for permission in document.permissions
+    )
+    assert document.entry_points["mcp"].endswith("/mcp")
+    assert set(document.health) == {"live", "ready"}
+
+
+def test_manifest_path_is_served_by_the_gate():
+    assert MANIFEST_PATH == AgentAppManifest.PATH
+    assert MANIFEST_PATH == "/.well-known/agent-app.json"
+
+
+async def test_livez_never_touches_the_database():
+    """A liveness failure means "restart me", so it must not depend on anything
+    a restart cannot fix -- a pool that raised on use is the proof."""
+    with _pool(_ExplodingPool()):
+        capture = await _get(LIVE_PATH)
+    assert capture.status == 200
+    assert capture.json() == {"status": "ok"}
+
+
+async def test_readyz_without_a_pool_is_503():
+    """The normal answer while the lifespan has not run -- and never a 401."""
+    with _pool(None):
+        capture = await _get(READY_PATH)
+    assert capture.status == 503
+    assert capture.json() == {"status": "unavailable"}
+
+
+@pytest.mark.parametrize("healthy, expected", [(True, 200), (False, 503)])
+async def test_readyz_reports_the_database_round_trip(healthy, expected):
+    with _pool(_PingPool(healthy)):
+        capture = await _get(READY_PATH)
+    assert capture.status == expected
+
+
+async def test_healthz_stays_an_alias_of_readyz():
+    with _pool(_PingPool(True)):
+        capture = await _get(HEALTH_PATH)
+    assert capture.status == 200
+    assert capture.json()["status"] == "ok"
 
 
 # ── Body limits ──────────────────────────────────────────────────────────────

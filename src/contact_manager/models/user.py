@@ -27,12 +27,17 @@ from .token import ApiToken, ApiTokenScope, generate_token, hash_token
 # resource document from `AuthSettings.required_scopes`, so values stored in
 # the database must come from this same set or the two drift apart.
 #
-# Two, and deliberately no third for contact points. A token that may edit a
-# contact must be able to edit its phone numbers; splitting that produces a
-# state where the contact is editable and its details are not, which is not a
-# permission anyone wants.
-READ = "contacts:read"
-WRITE = "contacts:write"
+# The namespace is `<app_id>.<resource>:<action>`: `app_id` is the stable
+# identity the AppManifest publishes (contact_manager.manifest), so it is
+# defined once here, next to the scopes that spell it.
+#
+# Two scopes, and deliberately no third for contact points. A token that may
+# edit a contact must be able to edit its phone numbers; splitting that
+# produces a state where the contact is editable and its details are not,
+# which is not a permission anyone wants.
+APP_ID = "contact"
+READ = f"{APP_ID}.contacts:read"
+WRITE = f"{APP_ID}.contacts:write"
 SCOPES: tuple[str, ...] = (READ, WRITE)
 DEFAULT_SCOPES: tuple[str, ...] = SCOPES
 

@@ -33,17 +33,23 @@ from .auth import (
     parse_bearer,
     publish_resolved,
 )
-from .config import configure_logging, get_server_config
+from .config import ServerConfig, configure_logging, get_server_config
 from .credentials import SdkTokenVerifier
 from .db import close_pool, connection, create_pool
 from .errors import ContactManagerError
 from .identity import current_user_id
+from .manifest import AgentAppManifest
 from .models import SCOPES, Contact, ContactPoint, User
 from .schema import create_all
 from .vcard import VCardError, VCardService
 
 MCP_PATH = "/mcp"
 PRM_PATH = "/.well-known/oauth-protected-resource"
+MANIFEST_PATH = AgentAppManifest.PATH
+LIVE_PATH = "/livez"
+READY_PATH = "/readyz"
+#: Kept as an alias of :data:`READY_PATH`: existing deployments and clients
+#: already probe it, and it asks the same question (can this instance serve?).
 HEALTH_PATH = "/healthz"
 
 #: JSON-RPC call bodies are a few hundred bytes.  The SDK caps the request body
@@ -135,14 +141,19 @@ class _ScopeEnforcement:
     A token that does not resolve is passed through untouched, leaving the 401 to
     the SDK so the two paths cannot drift.
 
-    The same wrapper answers the two unauthenticated GETs that have to exist
+    The same wrapper answers the unauthenticated GETs that have to exist
     outside the SDK's own paths: the OAuth protected-resource metadata
-    (:data:`PRM_PATH`) and the health probe (:data:`HEALTH_PATH`).
+    (:data:`PRM_PATH`), the application manifest (:data:`MANIFEST_PATH`) and
+    the health probes (:data:`LIVE_PATH`, :data:`READY_PATH`,
+    :data:`HEALTH_PATH`).
     """
 
-    def __init__(self, app, resource_url: str) -> None:
+    def __init__(self, app, server: ServerConfig) -> None:
         self.app = app
-        self.resource_url = resource_url.rstrip("/")
+        self.server = server
+        self.resource_url = server.public_url.rstrip("/")
+        # Built once: the document changes only when the process's settings do.
+        self.manifest = AgentAppManifest(server).build()
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -150,13 +161,19 @@ class _ScopeEnforcement:
             return
 
         path = scope.get("path", "")
-        if scope.get("method") == "GET" and path.startswith(PRM_PATH):
-            await self._send_prm(send)
-            return
-
-        if scope.get("method") == "GET" and path == HEALTH_PATH:
-            await self._send_health(STATE.pool, send)
-            return
+        if scope.get("method") == "GET":
+            if path.startswith(PRM_PATH):
+                await self._send_prm(send)
+                return
+            if path == MANIFEST_PATH:
+                await self._send_manifest(send)
+                return
+            if path == LIVE_PATH:
+                await self._send_liveness(send)
+                return
+            if path in (READY_PATH, HEALTH_PATH):
+                await self._send_readiness(STATE.pool, send)
+                return
 
         # The pool is created in the lifespan, which runs after this wrapper is
         # built, so it is read per request rather than captured.
@@ -313,12 +330,30 @@ class _ScopeEnforcement:
             extra_headers=[(b"www-authenticate", f"Bearer {challenge}".encode())],
         )
 
-    async def _send_health(self, pool, send) -> None:
-        """Report whether this process can actually serve.
+    async def _send_manifest(self, send) -> None:
+        """Serve the application manifest the management plane reads.
+
+        Unauthenticated by design: it names the app and its permissions, never
+        a credential.  The document was validated when it was built, so a
+        malformed one cannot reach here.
+        """
+        await _send_json(send, 200, self.manifest.document())
+
+    async def _send_liveness(self, send) -> None:
+        """Answer ``/livez``: the process is up and its event loop responds.
+
+        Deliberately zero I/O -- no pool, no database, no clock.  A liveness
+        failure means "restart me", so it must not be caused by a dependency
+        that a restart cannot fix.
+        """
+        await _send_json(send, 200, {"status": "ok"})
+
+    async def _send_readiness(self, pool, send) -> None:
+        """Report whether this process can actually serve (``/readyz``).
 
         ``pool is None`` means the lifespan has not run, which is the normal
         answer while the process is still starting.  Once there is a pool, the
-        database is probed with ``ping`` (``SELECT 1``): a health check that
+        database is probed with ``ping`` (``SELECT 1``): a readiness check that
         never touches the database reports a container that is running but
         unable to answer a single tool call.
 
@@ -334,7 +369,7 @@ class _ScopeEnforcement:
                 async with connection(pool) as backend:
                     healthy = bool(await backend.ping())
             except Exception as exc:
-                log.warning("health check failed: %s", exc)
+                log.warning("readiness check failed: %s", exc)
         await _send_json(
             send, 200 if healthy else 503, {"status": "ok" if healthy else "unavailable"}
         )
@@ -1085,7 +1120,7 @@ def build_asgi_app():
             allowed_origins=server_config.effective_allowed_origins(),
         ),
     )
-    return _ScopeEnforcement(inner, server_config.public_url)
+    return _ScopeEnforcement(inner, server_config)
 
 
 def run_server() -> None:

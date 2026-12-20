@@ -24,10 +24,12 @@ mechanism (`UserScopedQuery`), so a token behaves identically on either.
 - **ApiToken** — one bearer credential, invalidated by `revoked_at`
 - **ApiTokenScope** — one granted scope per row, composite primary key
 - PostgreSQL with JSONB for `tags`; `TIMESTAMPTZ` throughout; `ILIKE` for search
-- Scope vocabulary is closed: `contacts:read`, `contacts:write`. Only two, and
-  deliberately not a third for points — a token that may edit a contact must be
-  able to edit its phone numbers, and splitting that produces a state where a
-  contact is editable but its details are not.
+- Scope vocabulary is closed: `contact.contacts:read`, `contact.contacts:write`.
+  Only two, and deliberately not a third for points — a token that may edit a
+  contact must be able to edit its phone numbers, and splitting that produces a
+  state where a contact is editable but its details are not. The `contact.`
+  prefix is the manifest's `app_id` (`contact_manager/manifest.py`), so the
+  namespace the console grants is the one the tools are gated by.
 
 ## Identity
 

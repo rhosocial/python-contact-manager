@@ -122,26 +122,44 @@ contact-manager-setup-db
 `CONTACT_TOKEN_FILE` 更安全：导出到环境变量的值在 `/proc/<pid>/environ` 里可见，
 文件可以只让本人读。
 
+## 应用清单与健康探针
+
+MCP 服务同时发布管理面（`agentplane-console`）需要的三组无认证端点：
+
+| 路径 | 回答什么 | 是否访问数据库 |
+|---|---|---|
+| `/.well-known/agent-app.json` | `AppManifest`：`app_id=contact`、版本、入口、权限、语言 | 否 |
+| `/livez` | 进程活着、事件循环能响应 | **否**（零 I/O） |
+| `/readyz`、`/healthz` | 这个实例现在能不能接请求 | 是（一次 `SELECT 1`） |
+
+`app_id` 是稳定的应用标识，也是权限命名空间的前缀：本服务的 scope 因此是
+`contact.contacts:read` / `contact.contacts:write`。`/healthz` 是 `/readyz` 的别名，
+保留给已有探针配置。清单由 `contact_manager/manifest.py` 中的 Pydantic 模型生成并校验，
+不含任何机密（服务令牌只在管理面一侧）。
+
+scope 改名不保留旧别名（本项目没有兼容策略，也不做迁移）：已签发令牌里存的是旧
+scope 名，需要重新签发。
+
 ## 工具与命令
 
-MCP 工具（scope 只有 `contacts:read` / `contacts:write` 两个，`whoami` 不需要任何
-scope）：
+MCP 工具（scope 只有 `contact.contacts:read` / `contact.contacts:write` 两个，
+`whoami` 不需要任何 scope）：
 
 | 工具 | scope | 说明 |
 |---|---|---|
 | `whoami` | 无 | 当前用户与令牌 scope |
-| `get_contact` | `contacts:read` | 按 ID 查询 |
-| `get_contact_card` | `contacts:read` | 联系人 + 全部联系方式，按 kind 分组一次返回 |
-| `list_contacts` | `contacts:read` | 分页、筛选、排序 |
-| `search_contacts` | `contacts:read` | 姓名 / 拼音 / 公司 / 联系方式 |
-| `create_contact` | `contacts:write` | 可内联首个联系方式 |
-| `update_contact` | `contacts:write` | 只改传入字段 |
-| `delete_contact` | `contacts:write` | 软删除 |
-| `add_contact_point` | `contacts:write` | |
-| `update_contact_point` | `contacts:write` | |
-| `delete_contact_point` | `contacts:write` | 硬删除 |
-| `import_vcard` | `contacts:write` | 导入 vCard 4.0（可多张，整批一个事务） |
-| `export_vcard` | `contacts:read` | 导出为 vCard 4.0 文本 |
+| `get_contact` | `contact.contacts:read` | 按 ID 查询 |
+| `get_contact_card` | `contact.contacts:read` | 联系人 + 全部联系方式，按 kind 分组一次返回 |
+| `list_contacts` | `contact.contacts:read` | 分页、筛选、排序 |
+| `search_contacts` | `contact.contacts:read` | 姓名 / 拼音 / 公司 / 联系方式 |
+| `create_contact` | `contact.contacts:write` | 可内联首个联系方式 |
+| `update_contact` | `contact.contacts:write` | 只改传入字段 |
+| `delete_contact` | `contact.contacts:write` | 软删除 |
+| `add_contact_point` | `contact.contacts:write` | |
+| `update_contact_point` | `contact.contacts:write` | |
+| `delete_contact_point` | `contact.contacts:write` | 硬删除 |
+| `import_vcard` | `contact.contacts:write` | 导入 vCard 4.0（可多张，整批一个事务） |
+| `export_vcard` | `contact.contacts:read` | 导出为 vCard 4.0 文本 |
 
 CLI 业务命令：`whoami` / `create` / `get` / `card` / `update` / `delete` / `list` /
 `search` / `point add|list|update|delete` / `vcard import|export`。
@@ -177,7 +195,8 @@ CLI 业务命令：`whoami` / `create` / `get` / `card` / `update` / `delete` / 
 | 文件 | 需要数据库 | 数量 | 覆盖 |
 |---|---|---|---|
 | `test_offline.py` | 否 | 52 | 身份上下文、生成 SQL、DDL、校验、拼音派生 |
-| `test_scopes.py` | 否 | 33 | 按工具的 ASGI 级授权门、PRM、健康检查 |
+| `test_scopes.py` | 否 | 41 | 按工具的 ASGI 级授权门、PRM、manifest 与健康检查 |
+| `test_manifest.py` | 否 | 6 | AppManifest 契约：权限命名空间、URL 字段、校验 |
 | `test_live.py` | 是 | 50 | 账户、凭据、CRUD、联系方式、搜索、隔离矩阵 |
 | `test_cli.py` | 是 | 29 | 真实子进程：信封、退出码、跨用户拒绝 |
 | `test_vcard.py` | 否 | 69 | vCard 编解码：转义、折行、结构化 N/ADR、映射与往返 |
@@ -186,8 +205,9 @@ CLI 业务命令：`whoami` / `create` / `get` / `card` / `update` / `delete` / 
 pytest tests/ -v
 ```
 
-数据库不可达时后两个**跳过**而非失败，`test_offline.py` 与 `test_scopes.py` 任何环境
-都能跑。`test_cli.py` 约 4 分钟——每个用例一个真实子进程，每次都要付冷启动导入的代价。
+数据库不可达时后两个**跳过**而非失败，`test_offline.py`、`test_scopes.py` 与
+`test_manifest.py` 任何环境都能跑。`test_cli.py` 约 4 分钟——每个用例一个真实子进程，
+每次都要付冷启动导入的代价。
 
 `test_live.py` 与 `test_cli.py` 会 drop 并重建全部 `cm_` 表，**把它们指向一个临时库，
 不要指向生产库**。`test_cli.py` 另有一个 module 级 fixture 补建 schema，因为
@@ -209,6 +229,7 @@ src/contact_manager/
 ├── models/         # base.py / user.py / token.py / contact.py / contact_point.py
 ├── schema/         # _column.py / users.py / tokens.py / contacts.py / contact_points.py
 ├── vcard/          # RFC 6350 互操作：text.py / property.py / card.py / values.py / mapping.py / service.py
+├── manifest.py     # /.well-known/agent-app.json 的 Pydantic 契约
 ├── mcp_server.py   # Streamable HTTP
 ├── cli.py          # CLI 入口
 └── setup_db.py     # 建表

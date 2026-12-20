@@ -296,7 +296,7 @@ def test_every_prepare_hook_runs(offline_backend, as_user):
 
 
 def test_scope_vocabulary_is_closed():
-    assert SCOPES == ("contacts:read", "contacts:write")
+    assert SCOPES == ("contact.contacts:read", "contact.contacts:write")
 
 
 def test_every_tool_has_a_scope_except_whoami():
@@ -324,7 +324,7 @@ def test_point_tools_reuse_the_contact_scopes():
         "update_contact_point",
         "delete_contact_point",
     ):
-        assert TOOL_SCOPES[tool] == "contacts:write"
+        assert TOOL_SCOPES[tool] == "contact.contacts:write"
 
 
 def test_sortable_fields_are_a_closed_list():

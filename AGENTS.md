@@ -34,6 +34,7 @@ src/contact_manager/
 │   ├── users.py  tokens.py  contacts.py  contact_points.py
 │   └── __init__.py # create_all() / drop_all()
 ├── vcard/          # RFC 6350 import/export: text codec, property/card, mapper, service
+├── manifest.py     # AppManifest published at /.well-known/agent-app.json
 ├── mcp_server.py   # Streamable HTTP MCP server
 ├── cli.py          # CLI entry point
 └── setup_db.py     # schema bootstrap
@@ -66,7 +67,9 @@ cross-user data leak.
    `_ScopeEnforcement` at the ASGI layer, because only there can a 403 be
    produced; a `ServerMiddleware` would surface as a JSON-RPC error under a 200.
    A token that cannot be resolved is passed through untouched so the SDK owns
-   every 401. The scope vocabulary is defined **once**, in `models/user.py`.
+   every 401. The scope vocabulary is defined **once**, in `models/user.py`, and
+   every scope is namespaced `<app_id>.<resource>:<action>` where `APP_ID` is
+   the stable identity the manifest publishes.
 
    "Cannot be resolved" has to mean *any* failure to resolve, not just the
    domain errors. Both places that look a token up — the scope gate and

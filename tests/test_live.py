@@ -31,7 +31,7 @@ async def test_open_account_issues_a_working_token(tables):
     assert token.startswith("cm_")
     record = await User.resolve_token(token)
     assert record.user_id == user.id
-    assert sorted(record.scope_list) == ["contacts:read", "contacts:write"]
+    assert sorted(record.scope_list) == ["contact.contacts:read", "contact.contacts:write"]
 
 
 async def test_duplicate_username_is_refused(tables):
