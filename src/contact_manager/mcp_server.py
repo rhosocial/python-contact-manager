@@ -4,7 +4,7 @@ Identity arrives as a bearer token in the ``Authorization`` header.  The SDK's
 ``AuthContextMiddleware`` verifies it before any tool runs and publishes the
 result on a request-scoped ContextVar, so tools never see a token and never
 take an identity argument — ``Contact``'s query class reads the verified
-subject through :func:`contact_manager.identity.current_user_id`.
+subject through :func:`contact_manager.identity.current_subject`.
 
 No MCP tool may enumerate across users.  ``User`` and ``ApiToken`` are not
 user-scoped models (management code needs cross-user reads), so exposing them
@@ -17,9 +17,11 @@ import json
 import logging
 import os
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from datetime import date
-from typing import Any, AsyncIterator, Optional
+from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
@@ -33,13 +35,22 @@ from .auth import (
     parse_bearer,
     publish_resolved,
 )
-from .config import ServerConfig, configure_logging, get_server_config
-from .credentials import SdkTokenVerifier
-from .db import close_pool, connection, create_pool
-from .errors import ContactManagerError
-from .identity import current_user_id
+from .config import (
+    ServerConfig,
+    configure_logging,
+    get_identity_system,
+    get_server_config,
+)
+from .credentials import LocalAccessTokenSource, SdkTokenVerifier, selected_source
+from .db import (
+    close_pool,
+    connection,
+    create_identity_pool,
+    create_pool,
+)
+from .identity import current_subject
 from .manifest import AgentAppManifest
-from .models import SCOPES, Contact, ContactPoint, User
+from .models import SCOPES, Contact, ContactPoint
 from .schema import create_all
 from .vcard import VCardError, VCardService
 
@@ -65,6 +76,7 @@ DRAIN_CEILING_BYTES = 4 * 1024 * 1024
 
 log = logging.getLogger(__name__)
 
+
 class _ProcessState:
     """Holds the process's connection pool, set by the lifespan.
 
@@ -80,13 +92,23 @@ class _ProcessState:
     ``build_server``, and neither holds a reference to the other.
     """
 
-    __slots__ = ("pool",)
+    __slots__ = ("identity_pool", "pool")
 
     def __init__(self) -> None:
         self.pool: Any = None
+        #: The identity application's pool. Distinct from :attr:`pool`: its
+        #: tables belong to another application and are only read.
+        self.identity_pool: Any = None
 
 
 STATE = _ProcessState()
+
+
+def credential_source():
+    """The credential check of the deployment's identity system."""
+    # Read at verification time: the lifespan creates the pool after this
+    # factory has already run.
+    return selected_source(pool_provider=lambda: STATE.identity_pool)
 
 
 def auto_migrate() -> bool:
@@ -107,6 +129,11 @@ def worker_count() -> int:
 async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
     configure_logging()
     STATE.pool = await create_pool()
+    # The identity database is only read by the local credential check; in
+    # agentplane mode the JWT is verified locally against its JWKS.
+    STATE.identity_pool = (
+        await create_identity_pool() if get_identity_system() == "local" else None
+    )
     try:
         if not auto_migrate():
             # Several instances booting at once would otherwise all issue
@@ -119,6 +146,7 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
         yield {}
     finally:
         await close_pool(STATE.pool)
+        await close_pool(STATE.identity_pool)
 
 
 class _ScopeEnforcement:
@@ -148,10 +176,14 @@ class _ScopeEnforcement:
     :data:`HEALTH_PATH`).
     """
 
-    def __init__(self, app, server: ServerConfig) -> None:
+    def __init__(
+        self, app, server: ServerConfig, source: LocalAccessTokenSource | None = None
+    ) -> None:
         self.app = app
         self.server = server
         self.resource_url = server.public_url.rstrip("/")
+        # No pool means no credential can resolve; tests rely on that default.
+        self.source = source or LocalAccessTokenSource()
         # Built once: the document changes only when the process's settings do.
         self.manifest = AgentAppManifest(server).build()
 
@@ -194,68 +226,47 @@ class _ScopeEnforcement:
             payload = None
 
         reset = None
-        # The connection is held across the downstream call, not just across the
-        # lookup below.  ``pool.connection()`` reuses an already-open context, so
-        # _PooledConnectionMiddleware (which every request needs anyway) picks this
-        # one up instead of borrowing a second.  That second borrow was costing a
-        # full ``SELECT 1`` liveness probe — a whole extra round trip on a
-        # remote database — for a connection the request was going to take anyway.
-        async with AsyncExitStack() as stack:
-            if required := self._required_scope(payload):
-                header = _header(scope, "authorization")
-                token = parse_bearer(header)
-                if not token:
-                    # No credential at all: let the SDK answer 401.
-                    await self.app(scope, _replay(messages, receive), send)
+        # The identity source opens its own read-only connection to the
+        # identity database and closes it before returning, so nothing from
+        # that schema is held across the downstream call.
+        if required := self._required_scope(payload):
+            header = _header(scope, "authorization")
+            token = parse_bearer(header)
+            if not token:
+                # No credential at all: let the SDK answer 401.
+                await self.app(scope, _replay(messages, receive), send)
+                return
+
+            principal = None
+            try:
+                principal = await self.source.verify(token)
+            except Exception as exc:  # noqa: BLE001
+                # The lookup could not be completed at all -- the identity
+                # database is unreachable or the pool is exhausted.  The gate's
+                # only job is to *stop* a request it can prove is under-scoped;
+                # failing to resolve proves nothing, so it defers and the SDK
+                # produces the real diagnosis.
+                log.warning("scope check could not resolve the token: %s", exc)
+
+            if principal is not None:
+                if required not in principal.scopes:
+                    await self._send_scope_error(send, required)
                     return
 
-                await stack.enter_async_context(connection(pool))
-                record = None
-                try:
-                    record = await User.resolve_token(token)
-                    # ARRAY_AGG over zero rows is NULL, not an empty list.
-                    granted = tuple(record.scope_list or ())
-                except ContactManagerError:
-                    # Present but unusable — unknown, revoked, expired, or the
-                    # account is closed.  Delegating keeps every invalid-credential
-                    # response in the SDK's hands; answering 403 here would both
-                    # misreport the cause and bypass its 401 challenge.
-                    record = None
-                except Exception as exc:  # noqa: BLE001
-                    # The lookup could not be completed at all — no backend
-                    # configured, the database is unreachable, the pool is
-                    # exhausted.  Letting that escape turns every request into a
-                    # 500 escaping this wrapper, which is not an answer this
-                    # layer is allowed to give: the documented outcomes here are
-                    # 401, 403, 413 and pass-through.
-                    #
-                    # The gate's only job is to *stop* a request it can prove is
-                    # under-scoped.  Failing to resolve proves nothing, so it
-                    # defers, and the SDK performs its own lookup and produces
-                    # the real diagnosis.  That also keeps a database outage
-                    # from being reported as an authentication problem.
-                    log.warning("scope check could not resolve the token: %s", exc)
-                    record = None
+                # The SDK is about to ask the verifier about this same token.
+                # Hand over what we just resolved so it does not look it up
+                # again.  Only successes are published: a failure must still be
+                # answered by the SDK, and the memo must never outlive this
+                # request.
+                reset = publish_resolved(token, principal)
 
-                if record is not None:
-                    if required not in granted:
-                        await self._send_scope_error(send, required)
-                        return
+        try:
+            await self.app(scope, _replay(messages, receive), send)
+        finally:
+            if reset is not None:
+                clear_resolved(reset)
 
-                    # The SDK is about to ask the verifier about this same token.
-                    # Hand over what we just resolved so it does not look it up
-                    # again.  Only successes are published: a failure must still
-                    # be answered by the SDK, and the memo must never outlive this
-                    # request.
-                    reset = publish_resolved(token, record)
-
-            try:
-                await self.app(scope, _replay(messages, receive), send)
-            finally:
-                if reset is not None:
-                    clear_resolved(reset)
-
-    async def _drain_refusal(self, receive, too_large: "_BodyTooLarge") -> None:
+    async def _drain_refusal(self, receive, too_large: _BodyTooLarge) -> None:
         """Read out a body that was refused for being too large.
 
         Skipped entirely when the body had already arrived in full: there is
@@ -273,7 +284,7 @@ class _ScopeEnforcement:
             log.debug("client disconnected while discarding an oversized body: %s", exc)
 
     @staticmethod
-    def _required_scope(payload) -> Optional[str]:
+    def _required_scope(payload) -> str | None:
         """Which scope this call needs, or ``None`` to defer to the SDK.
 
         The whole envelope is caller-controlled, so nothing here is trusted to
@@ -371,12 +382,14 @@ class _ScopeEnforcement:
             except Exception as exc:
                 log.warning("readiness check failed: %s", exc)
         await _send_json(
-            send, 200 if healthy else 503, {"status": "ok" if healthy else "unavailable"}
+            send,
+            200 if healthy else 503,
+            {"status": "ok" if healthy else "unavailable"},
         )
 
 
 async def _send_json(
-    send, status: int, payload: dict, extra_headers: Optional[list] = None
+    send, status: int, payload: dict, extra_headers: list | None = None
 ) -> None:
     """Emit one complete JSON response.
 
@@ -479,7 +492,7 @@ def _replay(messages: list, receive):
     return replay
 
 
-def _header(scope: dict, name: str) -> Optional[str]:
+def _header(scope: dict, name: str) -> str | None:
     """Read a request header.
 
     ASGI header names arrive as bytes, so the lookup key is encoded before the
@@ -509,7 +522,6 @@ class _PooledConnectionMiddleware(ServerMiddleware):
             return await call_next(ctx)
 
 
-
 def build_server() -> MCPServer:
     """Construct the server with authentication wired in."""
     server_config = get_server_config()
@@ -529,24 +541,15 @@ def build_server() -> MCPServer:
         ),
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
-        token_verifier=SdkTokenVerifier(
-            # The SDK verifies from its own authentication layer, outside the
-            # request middleware, so the verifier needs the pool and a way into
-            # a connection scope.  Injected rather than imported: this module
-            # imports `credentials`, so importing back would be a cycle.
-            pool=lambda: STATE.pool,
-            connection=connection,
-        ),
+        token_verifier=SdkTokenVerifier(credential_source()),
         auth=AuthSettings(
             issuer_url=server_config.public_url,
             resource_server_url=server_config.public_url,
-            # Declared explicitly rather than left to default in 3.0.  This
-            # service has no external identity provider: a bearer token is
-            # opaque and resolves only if its SHA-256 digest is a row in
-            # cm_api_tokens, so `User.resolve_token` is the whole check and
-            # there is no separate audience for the SDK to compare against.
-            # That is also why a token from another service sharing this
-            # database cannot work here — it is not in this table at all.
+            # Declared explicitly rather than left to default in 3.0.  In the
+            # local system the bearer token is opaque and carries no separate
+            # audience for the SDK to compare; the credential source is the
+            # whole check.  In the agentplane system the verifier owns the
+            # issuer/audience rules.
             validate_token_resource=False,
             # Left empty on purpose: the SDK enforces these globally, which would
             # make every scope all-or-nothing.  _ScopeEnforcement checks per
@@ -582,7 +585,7 @@ def _point_to_dict(p: ContactPoint) -> dict:
     }
 
 
-def _group_points(points: Optional[list]) -> dict:
+def _group_points(points: list | None) -> dict:
     """Group contact points by kind, primary first inside each group.
 
     Grouping is done here rather than in SQL: it is presentation, it keeps the
@@ -596,7 +599,7 @@ def _group_points(points: Optional[list]) -> dict:
     return grouped
 
 
-def _contact_to_dict(c, points: Optional[list] = None) -> dict:
+def _contact_to_dict(c, points: list | None = None) -> dict:
     """Render a contact.
 
     ``points`` is only meaningful when the caller passed ``derived=True``; without
@@ -623,7 +626,7 @@ def _contact_to_dict(c, points: Optional[list] = None) -> dict:
     return data
 
 
-async def _resolve_contact(contact_id: int) -> tuple[Optional[Contact], Optional[dict]]:
+async def _resolve_contact(contact_id: int) -> tuple[Contact | None, dict | None]:
     """Load one of the caller's contacts, or an error payload.
 
     Every path that takes a contact id goes through here.  ``Contact.find_one``
@@ -636,7 +639,7 @@ async def _resolve_contact(contact_id: int) -> tuple[Optional[Contact], Optional
     return contact, None
 
 
-async def _resolve_point(point_id: int) -> tuple[Optional[ContactPoint], Optional[dict]]:
+async def _resolve_point(point_id: int) -> tuple[ContactPoint | None, dict | None]:
     """Load one of the caller's contact points, or an error payload."""
     point = await ContactPoint.find_one(point_id)
     if point is None:
@@ -656,15 +659,16 @@ async def whoami() -> dict:
     operating on the right account.
     """
     token = get_access_token()
-    user = await User.find_one(current_user_id())
+    expires_at = token.expires_at if token else None
+    if isinstance(expires_at, (int, float)):
+        expires_at = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()
+    elif expires_at is not None:
+        expires_at = expires_at.isoformat()
     return {
-        "user_id": user.id,
-        "username": user.username,
+        "user_id": current_subject(),
         "client_id": token.client_id if token else None,
         "scopes": list(token.scopes) if token else [],
-        "expires_at": token.expires_at.isoformat()
-        if token and token.expires_at
-        else None,
+        "expires_at": expires_at,
     }
 
 
@@ -715,10 +719,10 @@ async def get_contact_card(contact_id: int) -> dict:
 async def list_contacts(
     page: int = 1,
     page_size: int = 20,
-    company: Optional[str] = None,
-    tag: Optional[str] = None,
-    favorite: Optional[bool] = None,
-    keyword: Optional[str] = None,
+    company: str | None = None,
+    tag: str | None = None,
+    favorite: bool | None = None,
+    keyword: str | None = None,
     sort_by: str = "name_normalized",
     sort_order: str = "asc",
 ) -> dict:
@@ -793,17 +797,17 @@ async def search_contacts(
 @mcp.tool()
 async def create_contact(
     name: str,
-    company: Optional[str] = None,
-    title: Optional[str] = None,
-    department: Optional[str] = None,
-    birthday: Optional[str] = None,
-    note: Optional[str] = None,
+    company: str | None = None,
+    title: str | None = None,
+    department: str | None = None,
+    birthday: str | None = None,
+    note: str | None = None,
     is_favorite: bool = False,
-    tags: Optional[list] = None,
-    mobile: Optional[str] = None,
-    email: Optional[str] = None,
-    wechat: Optional[str] = None,
-    address: Optional[str] = None,
+    tags: list | None = None,
+    mobile: str | None = None,
+    email: str | None = None,
+    wechat: str | None = None,
+    address: str | None = None,
 ) -> dict:
     """Create a new contact owned by the authenticated user.
 
@@ -875,14 +879,14 @@ async def create_contact(
 @mcp.tool()
 async def update_contact(
     contact_id: int,
-    name: Optional[str] = None,
-    company: Optional[str] = None,
-    title: Optional[str] = None,
-    department: Optional[str] = None,
-    birthday: Optional[str] = None,
-    note: Optional[str] = None,
-    is_favorite: Optional[bool] = None,
-    tags: Optional[list] = None,
+    name: str | None = None,
+    company: str | None = None,
+    title: str | None = None,
+    department: str | None = None,
+    birthday: str | None = None,
+    note: str | None = None,
+    is_favorite: bool | None = None,
+    tags: list | None = None,
 ) -> dict:
     """Update one of the authenticated user's contacts. Only provided fields change.
 
@@ -953,7 +957,7 @@ async def add_contact_point(
     contact_id: int,
     kind: str,
     value: str,
-    label: Optional[str] = None,
+    label: str | None = None,
     primary: bool = False,
 ) -> dict:
     """Add one way to reach an existing contact: a phone number, email, and so on.
@@ -985,10 +989,10 @@ async def add_contact_point(
 @mcp.tool()
 async def update_contact_point(
     point_id: int,
-    value: Optional[str] = None,
-    label: Optional[str] = None,
-    kind: Optional[str] = None,
-    primary: Optional[bool] = None,
+    value: str | None = None,
+    label: str | None = None,
+    kind: str | None = None,
+    primary: bool | None = None,
 ) -> dict:
     """Update one of the authenticated user's contact points. Only provided fields change.
 
@@ -1120,7 +1124,7 @@ def build_asgi_app():
             allowed_origins=server_config.effective_allowed_origins(),
         ),
     )
-    return _ScopeEnforcement(inner, server_config)
+    return _ScopeEnforcement(inner, server_config, credential_source())
 
 
 def run_server() -> None:

@@ -10,7 +10,7 @@ reproduces the original line for anything that was not touched.
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping, Optional
+from collections.abc import Iterable, Mapping
 
 from .errors import VCardError
 from .text import VCardText
@@ -23,8 +23,8 @@ class VCardProperty:
         self,
         name: str,
         value: str = "",
-        params: Optional[Mapping[str, Iterable[str]]] = None,
-        group: Optional[str] = None,
+        params: Mapping[str, Iterable[str]] | None = None,
+        group: str | None = None,
     ) -> None:
         self.name = name.strip().upper()
         self.value = value

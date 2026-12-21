@@ -12,8 +12,8 @@ of thing that gets swapped without anyone noticing.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
-from typing import ClassVar, Optional
+from datetime import UTC, date, datetime
+from typing import ClassVar
 
 from pydantic import BaseModel
 
@@ -167,7 +167,7 @@ class VCardDate:
     )
 
     @classmethod
-    def parse_date(cls, value: str) -> Optional[date]:
+    def parse_date(cls, value: str) -> date | None:
         """The date in a vCard date-and-or-time value, or ``None``.
 
         ``--0517`` (a birthday with no year) has no representation in a
@@ -187,7 +187,7 @@ class VCardDate:
         return value.strftime("%Y%m%d")
 
     @classmethod
-    def parse_timestamp(cls, value: str) -> Optional[datetime]:
+    def parse_timestamp(cls, value: str) -> datetime | None:
         """The timestamp in a REV value, or ``None``.
 
         A vCard timestamp without a zone is UTC by definition (§6.7.4), so no
@@ -199,7 +199,7 @@ class VCardDate:
             text = text[:-1]
         for fmt in cls.TIMESTAMP_FORMATS:
             try:
-                return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+                return datetime.strptime(text, fmt).replace(tzinfo=UTC)
             except ValueError:
                 continue
         try:
@@ -207,12 +207,12 @@ class VCardDate:
         except ValueError:
             return None
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
         return parsed
 
     @classmethod
     def format_timestamp(cls, value: datetime) -> str:
         """UTC basic timestamp, e.g. ``19961022T140000Z``."""
         if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")

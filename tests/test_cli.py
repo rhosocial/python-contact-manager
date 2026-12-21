@@ -38,6 +38,24 @@ def _run(args, token=None, extra_env=None):
         env.pop("CONTACT_TOKEN", None)
         env.pop("CONTACT_TOKEN_FILE", None)
     env.update(extra_env or {})
+    # The subprocess must reach the same database as the fixtures, including
+    # when the coordinates came from .env rather than the process environment.
+    try:
+        from contact_manager.config import get_db_config
+
+        database = get_db_config()
+    except Exception:  # noqa: BLE001 - --describe needs no database
+        pass
+    else:
+        env.update(
+            {
+                "CONTACT_DB_HOST": database.host,
+                "CONTACT_DB_PORT": str(database.port),
+                "CONTACT_DB_NAME": database.database,
+                "CONTACT_DB_USER": database.username,
+                "CONTACT_DB_PASSWORD": database.password,
+            }
+        )
     proc = subprocess.run(
         [sys.executable, "-c", RUNNER % (args,)],
         capture_output=True,
@@ -77,6 +95,10 @@ def cli_schema():
     """
     import asyncio
 
+    from rhosocial.activerecord.backend.errors import DatabaseError
+    from rhosocial.user.app.local.bootstrap import ASYNC_MODELS
+    from rhosocial.user.app.local.migrations import run_migrations_async
+
     from contact_manager.db import close_pool, connection, create_pool
     from contact_manager.schema import create_all
 
@@ -84,11 +106,21 @@ def cli_schema():
         pool = await create_pool()
         try:
             async with connection(pool) as backend:
-                await create_all(backend)
+                for model in ASYNC_MODELS:
+                    model.__backend__ = backend
+                try:
+                    await create_all(backend)
+                    await run_migrations_async(backend)
+                finally:
+                    for model in ASYNC_MODELS:
+                        model.__backend__ = None
         finally:
             await close_pool(pool)
 
-    asyncio.run(_ensure())
+    try:
+        asyncio.run(_ensure())
+    except DatabaseError as exc:
+        pytest.skip(str(exc))
 
 
 # ── Envelope, independent of any database ────────────────────────────────────
@@ -137,7 +169,7 @@ def test_describe_documents_every_command_the_parser_accepts():
 
     walk(_build_parser())
     # Grouping nodes take a subcommand rather than doing anything themselves.
-    found -= {"user", "token", "point"}
+    found -= {"point", "vcard"}
 
     assert found == documented, (
         f"undocumented: {sorted(found - documented)}; "
@@ -176,80 +208,68 @@ def test_stdout_is_always_a_single_json_document():
     assert out.count("\n") == 1, out
 
 
-# ── Management commands ──────────────────────────────────────────────────────
-
-
-def test_open_account_prints_the_token_once():
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    code, payload, out, err = _run(["user", "open", "--username", name])
-    assert code == 0, err
-    token = payload["data"]["token"]
-    assert token.startswith("cm_")
-    assert sorted(payload["data"]["scopes"]) == ["contact.contacts:read", "contact.contacts:write"]
-
-    # The plaintext is not recoverable from the database afterwards.
-    code2, payload2, _, err2 = _run(["token", "list", "--id", str(payload["data"]["user_id"])])
-    assert code2 == 0, f"exit={code2} stdout={out!r} stderr={_quiet(err2)}"
-    for item in payload2["data"]["items"]:
-        assert token not in json.dumps(item)
-        assert len(item["token_hash_prefix"]) == 8
-
-
-def test_token_list_never_shows_a_token():
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    code, opened, _, _ = _run(["user", "open", "--username", name])
-    code2, listed, _, err2 = _run(["token", "list", "--id", str(opened["data"]["user_id"])])
-    assert code2 == 0, f"exit={code2} stderr={_quiet(err2)}"
-    text = json.dumps(listed)
-    assert opened["data"]["token"] not in text
-    assert "cm_" not in text
-
-
-def test_duplicate_username_is_a_validation_error():
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    _run(["user", "open", "--username", name])
-    code, payload, out, err = _run(["user", "open", "--username", name])
-    assert code == 40
-    assert payload["error"]["code"] == "VALIDATION_ERROR"
-    assert "already taken" in payload["error"]["message"]
-
-
-def test_unknown_scope_is_refused():
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    code, payload, out, err = _run(
-        ["user", "open", "--username", name, "--scope", "contacts:admin"]
-    )
-    assert code == 40
-    assert "unknown scope" in payload["error"]["message"]
-
-
 # ── Business commands, against a live database ───────────────────────────────
+
+
+def _provision(name: str) -> dict:
+    """Create one identity account with a full-scope token in-process.
+
+    The CLI no longer manages accounts: the identity application does.  These
+    tests drive the CLI's *business* commands, so the fixture only needs a real
+    credential that the subprocess can resolve.
+    """
+    import asyncio
+
+    from rhosocial.user.app.local.auth import create_access_token_async
+    from rhosocial.user.app.local.bootstrap import ASYNC_MODELS
+    from rhosocial.user.app.local.profile import create_user_async
+    from rhosocial.user.identity.password import set_password_async
+
+    from contact_manager.db import close_pool, connection, create_pool
+    from contact_manager.scopes import SCOPES
+
+    async def _create():
+        pool = await create_pool()
+        try:
+            async with connection(pool) as backend:
+                for model in ASYNC_MODELS:
+                    model.__backend__ = backend
+                try:
+                    user = await create_user_async(name, f"{name}@example.io")
+                    await set_password_async(user, "account password")
+                    issued = await create_access_token_async(
+                        user, "cli", scopes=SCOPES
+                    )
+                finally:
+                    for model in ASYNC_MODELS:
+                        model.__backend__ = None
+        finally:
+            await close_pool(pool)
+        return {
+            "user_id": user.id,
+            "username": name,
+            "subject": str(user.id),
+            "token": issued.raw_token,
+        }
+
+    return asyncio.run(_create())
 
 
 @pytest.fixture(scope="module")
 def cli_account():
-    """One account and token, created through the real CLI entry point."""
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    code, payload, out, err = _run(["user", "open", "--username", name])
-    if code != 0:  # pragma: no cover - the database has to be up for this module
-        pytest.skip(f"cannot provision an account: {err or out}")
-    return payload["data"]
+    return _provision(f"cli{uuid.uuid4().hex[:8]}")
 
 
 @pytest.fixture(scope="module")
 def cli_other():
-    name = f"cli{uuid.uuid4().hex[:8]}"
-    code, payload, out, err = _run(["user", "open", "--username", name])
-    if code != 0:  # pragma: no cover
-        pytest.skip("cannot provision a second account")
-    return payload["data"]
+    return _provision(f"cli{uuid.uuid4().hex[:8]}")
 
 
 def test_whoami_reports_the_caller(cli_account):
     code, payload, out, err = _run(["whoami"], token=cli_account["token"])
     assert code == 0, err
-    assert payload["data"]["username"] == cli_account["username"]
-    assert payload["data"]["is_active"] is True
+    assert payload["data"]["user_id"] == cli_account["user_id"]
+    assert payload["data"]["subject"] == cli_account["subject"]
 
 
 def test_create_then_get(cli_account):

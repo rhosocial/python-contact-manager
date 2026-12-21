@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import __version__
 from .config import ServerConfig
-from .models import APP_ID, READ, SCOPES, WRITE
+from .scopes import APP_ID, READ, SCOPES, WRITE
 
 #: ``app_id`` is the permission namespace prefix, so it may not contain the
 #: ``.`` that separates ``<app_id>.<resource>``.
@@ -275,7 +275,7 @@ class AgentAppManifest:
         platform's ``token_claims`` binding does not describe it.  ``scopes``
         is the vocabulary the tools are gated by.
         """
-        return {"binding": "opaque_token", "scopes": list(SCOPES)}
+        return {"binding": "central_access_token", "scopes": list(SCOPES)}
 
     def permission_label(self, scope: str) -> dict[str, str]:
         """The translated label of one scope; the scope name if none was written."""
@@ -284,7 +284,8 @@ class AgentAppManifest:
     def permissions(self) -> tuple[PermissionDescriptor, ...]:
         """Every permission a person may hold, in the vocabulary's own order."""
         return tuple(
-            PermissionDescriptor(name=scope, label=self.permission_label(scope)) for scope in SCOPES
+            PermissionDescriptor(name=scope, label=self.permission_label(scope))
+            for scope in SCOPES
         )
 
     def widgets(self) -> tuple[WidgetDescriptor, ...]:

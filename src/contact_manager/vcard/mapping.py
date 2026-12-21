@@ -25,8 +25,9 @@ writes them through the user-scoped models.
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timezone
-from typing import ClassVar, Iterable, Optional
+from collections.abc import Iterable
+from datetime import UTC, date, datetime
+from typing import ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -43,7 +44,7 @@ class VCardPoint(BaseModel):
 
     kind: str
     value: str
-    label: Optional[str] = None
+    label: str | None = None
     is_primary: bool = False
 
 
@@ -51,16 +52,16 @@ class VCardContact(BaseModel):
     """Everything one card contributes to one address-book entry."""
 
     name: str
-    company: Optional[str] = None
-    title: Optional[str] = None
-    department: Optional[str] = None
-    birthday: Optional[date] = None
-    note: Optional[str] = None
+    company: str | None = None
+    title: str | None = None
+    department: str | None = None
+    birthday: date | None = None
+    note: str | None = None
     tags: list[str] = Field(default_factory=list)
     points: list[VCardPoint] = Field(default_factory=list)
-    uid: Optional[str] = None
-    rev: Optional[str] = None
-    structured_name: Optional[StructuredName] = None
+    uid: str | None = None
+    rev: str | None = None
+    structured_name: StructuredName | None = None
 
 
 class ContactVCardMapper:
@@ -157,12 +158,12 @@ class ContactVCardMapper:
         )
 
     @classmethod
-    def structured_name(cls, card: VCard) -> Optional[StructuredName]:
+    def structured_name(cls, card: VCard) -> StructuredName | None:
         prop = card.get("N")
         return StructuredName.from_property(prop) if prop is not None else None
 
     @classmethod
-    def kind_of(cls, prop: VCardProperty) -> Optional[str]:
+    def kind_of(cls, prop: VCardProperty) -> str | None:
         """The contact-point kind a property stands for, or ``None``."""
         if prop.name == "TEL":
             types = {item.casefold() for item in prop.param("TYPE")}
@@ -226,7 +227,7 @@ class ContactVCardMapper:
         cls,
         contact: Contact,
         points: Iterable[ContactPoint] = (),
-        structured_name: Optional[StructuredName] = None,
+        structured_name: StructuredName | None = None,
     ) -> VCard:
         """Render a contact and its points as a vCard 4.0 object.
 
@@ -299,5 +300,5 @@ class ContactVCardMapper:
     @classmethod
     def rev_for(cls, contact: Contact) -> str:
         """REV is the last revision timestamp, from ``updated_at``."""
-        stamp: Optional[datetime] = getattr(contact, "updated_at", None)
-        return VCardDate.format_timestamp(stamp or datetime.now(timezone.utc))
+        stamp: datetime | None = getattr(contact, "updated_at", None)
+        return VCardDate.format_timestamp(stamp or datetime.now(UTC))

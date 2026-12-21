@@ -22,6 +22,8 @@ dependencies = [
     "pypinyin>=0.51",
     "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
     "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
+    "rhosocial-mcpserver",
+    "rhosocial-user",
     "uvicorn>=0.30",
 ]
 

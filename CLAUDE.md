@@ -21,7 +21,7 @@ src/contact_manager/
 ├── tables.py       # every table and index name, the `cm_` prefix lives here
 ├── db.py           # shared backend wiring — see the note below
 ├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken
-├── identity.py     # current_user_id(): the only place identity is read
+├── identity.py     # current_subject(): the only place identity is read
 ├── auth.py         # SDK TokenVerifier, a thin adapter over User.resolve_token
 ├── models/         # ActiveRecord models
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin

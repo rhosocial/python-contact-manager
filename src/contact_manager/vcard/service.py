@@ -11,8 +11,6 @@ bypass either.
 
 from __future__ import annotations
 
-from typing import Optional
-
 from pydantic import BaseModel, Field, ValidationError
 
 from ..models import Contact, ContactPoint, transaction
@@ -26,7 +24,7 @@ class DuplicateHint(BaseModel):
 
     id: int
     name: str
-    company: Optional[str] = None
+    company: str | None = None
 
 
 class VCardImportResult(BaseModel):
@@ -35,8 +33,8 @@ class VCardImportResult(BaseModel):
     contact_id: int
     name: str
     point_ids: list[int] = Field(default_factory=list)
-    uid: Optional[str] = None
-    rev: Optional[str] = None
+    uid: str | None = None
+    rev: str | None = None
     possible_duplicates: list[DuplicateHint] = Field(default_factory=list)
 
 

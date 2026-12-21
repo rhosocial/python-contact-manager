@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import ClassVar
 
 from pypinyin import Style, lazy_pinyin
 from rhosocial.activerecord.interface.update import IDataPreparationBehavior
 from rhosocial.activerecord.query import AsyncActiveQuery
 
-from ..identity import current_user_id
+from ..identity import current_subject
 
 
 class UserScopedQuery(AsyncActiveQuery):
@@ -41,7 +43,7 @@ class UserScopedQuery(AsyncActiveQuery):
     def __init__(self, model_class, *, user_scope: bool = True):
         super().__init__(model_class)
         if user_scope:
-            self.where(model_class.c.user_id == current_user_id())
+            self.where(model_class.c.user_id == current_subject())
 
 
 class UserOwnedMixin(IDataPreparationBehavior):
@@ -66,12 +68,12 @@ class UserOwnedMixin(IDataPreparationBehavior):
         return cls.__query_class__(cls, user_scope=False)
 
     def prepare_save_data(self, data: dict, is_new: bool) -> dict:
-        user_id = current_user_id()
-        data["user_id"] = user_id
+        subject = current_subject()
+        data["user_id"] = subject
         # Also reflect it on the instance: the framework hands this method a
         # payload, not the model, so without this the in-memory object would keep
         # the placeholder while the stored row has the real owner.
-        self.user_id = user_id
+        self.user_id = subject
         return data
 
 
@@ -182,3 +184,31 @@ class SearchableNameMixin(IDataPreparationBehavior):
             data[self.__search_normalized__] = normalize_name(source)
             data[self.__search_pinyin__] = pinyin_search_key(source)
         return data
+
+
+@asynccontextmanager
+async def transaction() -> AsyncIterator[None]:
+    """Run a unit of work in a transaction, joining one that is already open.
+
+    Prefers the pool's ``transaction()``, which already handles reentrancy and
+    rollback and is scoped to the current task's connection.  The fallback is
+    ``Model.transaction()``, whose manager is instance-level: a nested call on a
+    shared backend would commit the enclosing unit's work early and then let the
+    outer context commit again.
+    """
+    # Imported here, not at module scope: db.py imports the models, so a
+    # top-level import would be circular.
+    from ..db import current_pool
+    from .contact import Contact
+
+    pool = current_pool()
+    if pool is not None:
+        async with pool.transaction():
+            yield
+        return
+    backend = Contact.backend()
+    if backend.in_transaction:
+        yield
+    else:
+        async with Contact.transaction():
+            yield

@@ -10,7 +10,7 @@ caller can forget.
 
 from __future__ import annotations
 
-from typing import Iterable, Iterator, Optional
+from collections.abc import Iterable, Iterator
 
 from .errors import VCardError
 from .property import VCardProperty
@@ -27,7 +27,7 @@ class VCard:
     #: is how a phone number ends up with a stray backslash.
     SUPPORTED_VERSIONS = ("4.0",)
 
-    def __init__(self, properties: Optional[Iterable[VCardProperty]] = None) -> None:
+    def __init__(self, properties: Iterable[VCardProperty] | None = None) -> None:
         self.properties: list[VCardProperty] = list(properties or ())
 
     def __iter__(self) -> Iterator[VCardProperty]:
@@ -56,7 +56,7 @@ class VCard:
         of the file can find with an editor.
         """
         cards: list[VCard] = []
-        current: Optional[VCard] = None
+        current: VCard | None = None
         for number, line in enumerate(VCardText.unfold(text), start=1):
             if not line.strip():
                 continue
@@ -107,7 +107,7 @@ class VCard:
         wanted = name.upper()
         return [prop for prop in self.properties if prop.name == wanted]
 
-    def get(self, name: str) -> Optional[VCardProperty]:
+    def get(self, name: str) -> VCardProperty | None:
         """The first property with this name, or ``None``."""
         found = self.all(name)
         return found[0] if found else None

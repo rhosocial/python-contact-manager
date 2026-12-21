@@ -8,7 +8,9 @@ directly instead of checking one instance of it.
 
 from __future__ import annotations
 
+import ast
 from datetime import date
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -19,11 +21,8 @@ from contact_manager.models import (
     POINT_KINDS,
     SCOPES,
     SORTABLE_FIELDS,
-    ApiToken,
-    ApiTokenScope,
     Contact,
     ContactPoint,
-    User,
     normalize_name,
     pinyin_search_key,
 )
@@ -56,9 +55,6 @@ def test_every_table_is_prefixed():
 
 def test_table_and_model_agree():
     """A typo in one place would only surface as a missing relation at runtime."""
-    assert User.table_name() == "cm_users"
-    assert ApiToken.table_name() == "cm_api_tokens"
-    assert ApiTokenScope.table_name() == "cm_api_token_scopes"
     assert Contact.table_name() == "cm_contacts"
     assert ContactPoint.table_name() == "cm_contact_points"
 
@@ -73,8 +69,6 @@ def test_index_names_are_prefixed(offline_backend):
 def test_drop_order_is_children_first():
     """A child dropped after its parent would need CASCADE; none is declared."""
     assert DROP_ORDER.index("cm_contact_points") < DROP_ORDER.index("cm_contacts")
-    assert DROP_ORDER.index("cm_api_token_scopes") < DROP_ORDER.index("cm_api_tokens")
-    assert DROP_ORDER[-1] == "cm_users"
     assert len(DROP_ORDER) == len(ALL_TABLES)
 
 
@@ -90,7 +84,7 @@ def test_query_with_identity_carries_the_filter(offline_backend, as_user):
     with as_user(7):
         sql, params = Contact.query().to_sql()
     assert '"user_id" = %s' in sql
-    assert 7 in params
+    assert "7" in params
 
 
 def test_both_owned_tables_are_scoped(offline_backend, as_user):
@@ -115,17 +109,20 @@ def test_soft_delete_filter_is_applied(offline_backend, as_user):
 
 
 def test_contacts_ddl(offline_backend):
-    sql, _ = dict(
-        (n, f(offline_backend.dialect).to_sql()[0]) for n, f in TABLE_EXPRESSIONS
-    )["cm_contacts"].__class__ and next(
-        f(offline_backend.dialect).to_sql()[0]
-        for n, f in TABLE_EXPRESSIONS
-        if n == "cm_contacts"
-    ), None
+    sql, _ = (
+        dict((n, f(offline_backend.dialect).to_sql()[0]) for n, f in TABLE_EXPRESSIONS)[
+            "cm_contacts"
+        ].__class__
+        and next(
+            f(offline_backend.dialect).to_sql()[0]
+            for n, f in TABLE_EXPRESSIONS
+            if n == "cm_contacts"
+        ),
+        None,
+    )
     assert '"name_normalized" VARCHAR(100) NOT NULL' in sql
     assert '"name_pinyin" VARCHAR(200) NOT NULL' in sql
     assert '"birthday" DATE' in sql
-    assert "ON DELETE RESTRICT" in sql
     assert '"deleted_at"' in sql
 
 
@@ -146,7 +143,6 @@ def test_contact_points_cascade_from_contacts(offline_backend):
         if n == "cm_contact_points"
     )
     assert 'REFERENCES "cm_contacts"("id") ON DELETE CASCADE' in sql
-    assert 'REFERENCES "cm_users"("id") ON DELETE RESTRICT' in sql
 
 
 # ── Name normalisation ───────────────────────────────────────────────────────
@@ -157,10 +153,10 @@ def test_contact_points_cascade_from_contacts(offline_backend):
     [
         ("张三", "张三"),
         ("张 三", "张三"),
-        ("张　三", "张三"),          # ideographic space
+        ("张　三", "张三"),  # ideographic space
         ("  Alice   Wang  ", "alicewang"),
         ("ALICE", "alice"),
-        ("Ａｌｉｃｅ", "alice"),      # full-width latin folds to ASCII
+        ("Ａｌｉｃｅ", "alice"),  # full-width latin folds to ASCII
     ],
 )
 def test_normalize_name(raw, expected):
@@ -254,7 +250,7 @@ def test_prepare_save_data_derives_the_search_columns(offline_backend, as_user):
         data = c._prepare_save_data()
     assert data["name_normalized"] == "张三"
     assert data["name_pinyin"] == "zhangsan zs"
-    assert data["user_id"] == 1
+    assert data["user_id"] == "1"
 
 
 def test_rename_recomputes_both_derived_columns(offline_backend, as_user):
@@ -287,9 +283,9 @@ def test_every_prepare_hook_runs(offline_backend, as_user):
     """Three mixins compose because the framework walks the whole MRO."""
     with as_user(1):
         data = Contact(name="张三", tags=["t"])._prepare_save_data()
-    assert data["user_id"] == 1                      # UserOwnedMixin
-    assert data["name_pinyin"] == "zhangsan zs"      # SearchableNameMixin
-    assert data["tags"] == '["t"]'                   # JsonbListMixin
+    assert data["user_id"] == "1"  # UserOwnedMixin
+    assert data["name_pinyin"] == "zhangsan zs"  # SearchableNameMixin
+    assert data["tags"] == '["t"]'  # JsonbListMixin
 
 
 # ── Scopes ───────────────────────────────────────────────────────────────────
@@ -331,3 +327,100 @@ def test_sortable_fields_are_a_closed_list():
     """``list_page`` falls back for anything not in it, so it must not be a free field."""
     assert "name_normalized" in SORTABLE_FIELDS
     assert "user_id" not in SORTABLE_FIELDS
+
+
+class TestIdentitySystemSelection:
+    """The identity system is a deployment choice with one implementation each."""
+
+    def test_agentplane_mode_selects_the_jwt_source(self, monkeypatch):
+        monkeypatch.setenv("CONTACT_IDENTITY_SYSTEM", "agentplane")
+        monkeypatch.setenv("CONTACT_OAUTH_ISSUER", "https://issuer.example")
+        from contact_manager.credentials import (
+            AgentplaneTokenSource,
+            selected_source,
+        )
+
+        assert isinstance(selected_source(None), AgentplaneTokenSource)
+
+    def test_local_mode_selects_the_database_source(self, monkeypatch):
+        monkeypatch.delenv("CONTACT_IDENTITY_SYSTEM", raising=False)
+        from contact_manager.credentials import LocalAccessTokenSource, selected_source
+
+        assert isinstance(selected_source(None), LocalAccessTokenSource)
+
+    def test_the_identity_pool_is_read_at_verification_time(self):
+        """The server's lifespan creates the pool after the factory runs."""
+        from contact_manager.credentials import LocalAccessTokenSource, selected_source
+
+        current = {"pool": None}
+        source = selected_source(pool_provider=lambda: current["pool"])
+        assert isinstance(source, LocalAccessTokenSource)
+        assert source._pool() is None
+        marker = object()
+        current["pool"] = marker
+        assert source._pool() is marker
+
+    def test_an_unknown_identity_system_is_refused(self, monkeypatch):
+        from rhosocial.activerecord.backend.errors import DatabaseError
+
+        from contact_manager.config import (
+            get_identity_system,
+        )
+
+        monkeypatch.setenv("CONTACT_IDENTITY_SYSTEM", "keycloak")
+        with pytest.raises(DatabaseError, match="not a registered identity"):
+            get_identity_system()
+
+
+# ── Deployment boundary ──────────────────────────────────────────────────────
+
+
+class TestDeploymentImports:
+    """An ``agentplane`` deployment does not install the bundled identity app.
+
+    ``db.py`` and ``credentials.py`` sit on the import path of every
+    deployment, so a module-level ``rhosocial.user`` import would make the
+    service unimportable without the identity package.  Only ``local`` mode
+    needs it, and there it is imported inside the function that uses it.
+
+    Parsed with ``ast`` rather than imported: the assertion is about what runs
+    at import time, not about what a module happens to reference.
+    """
+
+    MODULES = ("credentials.py", "db.py")
+
+    @staticmethod
+    def _eager_imports(tree: ast.Module):
+        """The imports that execute when the module is imported.
+
+        Function bodies are deferred, and ``if TYPE_CHECKING:`` blocks never
+        run, so both are pruned; anything else left at module scope is eager.
+        """
+        pending = list(tree.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Name)
+                and node.test.id == "TYPE_CHECKING"
+            ):
+                continue
+            if isinstance(node, ast.ImportFrom):
+                yield node.module or ""
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    yield alias.name
+            pending.extend(ast.iter_child_nodes(node))
+
+    @pytest.mark.parametrize("name", MODULES)
+    def test_no_eager_identity_import(self, name):
+        path = Path(__file__).resolve().parents[1] / "src" / "contact_manager" / name
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        eager = [
+            module
+            for module in self._eager_imports(tree)
+            if module == "rhosocial.user" or module.startswith("rhosocial.user.")
+        ]
+        assert eager == []

@@ -15,7 +15,7 @@ foreign key to RESTRICT.
 
 from __future__ import annotations
 
-from typing import ClassVar, List, Optional
+from typing import ClassVar
 
 from pydantic import field_validator
 from rhosocial.activerecord.base.field_proxy import FieldProxy
@@ -59,15 +59,20 @@ class ContactPoint(
     in ``AGENTS.md``.
     """
 
-    __table_name__ = CONTACT_POINTS
+    __primary_key__ = "id"
     __pk_auto_generated__ = True
+
+    @classmethod
+    def table_name(cls) -> str:
+        return CONTACT_POINTS
+
     __query_class__ = UserScopedQuery
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
-    id: Optional[int] = None
+    id: int | None = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it.
-    user_id: int = 0
+    user_id: str = ""
     #: Supplied by the caller but only ever assigned from a resolved
     #: ``Contact.id`` — see rule 9 in ``AGENTS.md``.  ``UserOwnedMixin`` forces
     #: ``user_id`` and says nothing about this column, so a caller value written
@@ -75,7 +80,7 @@ class ContactPoint(
     contact_id: int = 0
     kind: str = "other"
     value: str = ""
-    label: Optional[str] = None
+    label: str | None = None
     is_primary: bool = False
 
     @field_validator("kind")
@@ -83,9 +88,7 @@ class ContactPoint(
     def known_kind(cls, v: str) -> str:
         candidate = (v or "").strip().lower()
         if candidate not in POINT_KINDS:
-            raise ValueError(
-                f"kind must be one of {', '.join(POINT_KINDS)}; got {v!r}"
-            )
+            raise ValueError(f"kind must be one of {', '.join(POINT_KINDS)}; got {v!r}")
         return candidate
 
     @field_validator("value")
@@ -95,14 +98,12 @@ class ContactPoint(
             raise ValueError("value must not be empty")
         cleaned = v.strip()
         if len(cleaned) > MAX_VALUE_LENGTH:
-            raise ValueError(
-                f"value must be at most {MAX_VALUE_LENGTH} characters"
-            )
+            raise ValueError(f"value must be at most {MAX_VALUE_LENGTH} characters")
         return cleaned
 
     @field_validator("label")
     @classmethod
-    def label_blank_to_none(cls, v: Optional[str]) -> Optional[str]:
+    def label_blank_to_none(cls, v: str | None) -> str | None:
         if v is None:
             return v
         cleaned = v.strip()
@@ -112,8 +113,8 @@ class ContactPoint(
     async def for_contact(
         cls,
         contact_id: int,
-        kind: Optional[str] = None,
-    ) -> List["ContactPoint"]:
+        kind: str | None = None,
+    ) -> list[ContactPoint]:
         """Return the caller's points for one contact, ordered for display.
 
         Primary first, then by kind, then by id, so the order is stable between

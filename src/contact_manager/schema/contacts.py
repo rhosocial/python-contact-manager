@@ -15,13 +15,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from rhosocial.activerecord.backend.expression import CreateTableExpression
-from rhosocial.activerecord.backend.expression.statements import ReferentialAction
+from rhosocial.activerecord.backend.expression.objects import Table
+from rhosocial.activerecord.backend.expression.statements import CreateTableStatement
 
 from ..models import Contact
 from ..tables import CONTACTS
 from ._column import TIMESTAMP, column
-from .users import TABLE_NAME as USERS_TABLE
 
 if TYPE_CHECKING:
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
@@ -29,7 +28,7 @@ if TYPE_CHECKING:
 TABLE_NAME = CONTACTS
 
 
-def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
+def create_table_expression(dialect: SQLDialectBase) -> CreateTableStatement:
     """Build ``CREATE TABLE IF NOT EXISTS cm_contacts`` for the given dialect."""
     columns = [
         column(
@@ -41,10 +40,8 @@ def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
         column(
             dialect,
             "user_id",
-            "INTEGER",
+            "VARCHAR(255)",
             not_null=True,
-            references=(USERS_TABLE, "id"),
-            on_delete=ReferentialAction.RESTRICT,
         ),
         column(dialect, "name", "VARCHAR(100)", not_null=True),
         column(dialect, "name_normalized", "VARCHAR(100)", not_null=True),
@@ -64,9 +61,9 @@ def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
         column(dialect, "deleted_at", TIMESTAMP),
     ]
 
-    return CreateTableExpression(
+    return CreateTableStatement(
         dialect=dialect,
-        table=TABLE_NAME,
+        table=Table(dialect, TABLE_NAME),
         columns=columns,
         if_not_exists=True,
     )

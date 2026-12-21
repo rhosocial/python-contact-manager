@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from typing import Annotated, ClassVar, List, Optional
+from typing import Annotated, ClassVar
 
 from pydantic import Field, field_validator
-from rhosocial.activerecord.base.field_proxy import FieldProxy
-from rhosocial.activerecord.base.fields import DerivedField
-from rhosocial.activerecord.backend.expression.core import Literal, Subquery
 from rhosocial.activerecord.backend.expression.functions.array import array_agg
 from rhosocial.activerecord.backend.expression.functions.json import json_build_object
+from rhosocial.activerecord.backend.expression.sources.subquery import Subquery
+from rhosocial.activerecord.backend.expression.types.string import TextType
+from rhosocial.activerecord.backend.expression.value_types.parameter import Parameter
+from rhosocial.activerecord.base.field_proxy import FieldProxy
+from rhosocial.activerecord.base.fields import DerivedField
 from rhosocial.activerecord.field.soft_delete import DefaultAsyncSoftDeleteMixin
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
 from rhosocial.activerecord.model import AsyncActiveRecord
@@ -63,7 +65,7 @@ def _point_list(dialect) -> Subquery:
     them in does not matter — unlike an aggregate spread across several parallel
     arrays, where an unspecified order would silently mis-pair columns.
 
-    The ``kind``/``value``/... keys go in as ``Literal(..., inline_literals=True)``.
+    The ``kind``/``value``/... keys go in as inlined ``Parameter`` literals.
     Passed as bare strings the ORM renders them as *bound parameters*, and
     ``json_build_object`` is declared ``VARIADIC "any"``, so PostgreSQL fails the
     whole statement with ``could not determine data type of parameter $1``.
@@ -77,15 +79,15 @@ def _point_list(dialect) -> Subquery:
                 dialect,
                 json_build_object(
                     dialect,
-                    Literal(dialect, "id", inline_literals=True),
+                    Parameter(dialect, "id", inline=True),
                     ContactPoint.c.id,
-                    Literal(dialect, "kind", inline_literals=True),
+                    Parameter(dialect, "kind", inline=True),
                     ContactPoint.c.kind,
-                    Literal(dialect, "value", inline_literals=True),
+                    Parameter(dialect, "value", inline=True),
                     ContactPoint.c.value,
-                    Literal(dialect, "label", inline_literals=True),
+                    Parameter(dialect, "label", inline=True),
                     ContactPoint.c.label,
-                    Literal(dialect, "is_primary", inline_literals=True),
+                    Parameter(dialect, "is_primary", inline=True),
                     ContactPoint.c.is_primary,
                 ),
             )
@@ -116,8 +118,13 @@ class Contact(
     instead, and ``create_contact`` surfaces them as ``possible_duplicates``.
     """
 
-    __table_name__ = CONTACTS
+    __primary_key__ = "id"
     __pk_auto_generated__ = True
+
+    @classmethod
+    def table_name(cls) -> str:
+        return CONTACTS
+
     __query_class__ = UserScopedQuery
     __jsonb_list_fields__ = _JSON_LIST_FIELDS
 
@@ -127,27 +134,25 @@ class Contact(
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
-    id: Optional[int] = None
+    id: int | None = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it on
     #: every write, so the value a caller supplies is never what gets stored.
-    user_id: int = 0
+    user_id: str = ""
     name: str = ""
     #: Written by ``SearchableNameMixin.prepare_save_data`` on every write that
     #: carries a name.  Defaults only so the model constructs.
     name_normalized: str = ""
     name_pinyin: str = ""
-    company: Optional[str] = None
-    title: Optional[str] = None
-    department: Optional[str] = None
-    birthday: Optional[date] = None
-    note: Optional[str] = None
-    avatar_url: Optional[str] = None
+    company: str | None = None
+    title: str | None = None
+    department: str | None = None
+    birthday: date | None = None
+    note: str | None = None
+    avatar_url: str | None = None
     is_favorite: bool = False
-    tags: Optional[list] = Field(default_factory=list)
+    tags: list | None = Field(default_factory=list)
 
-    point_list: ClassVar[
-        Annotated[Optional[list], DerivedField(_point_list)]
-    ]
+    point_list: ClassVar[Annotated[list | None, DerivedField(_point_list)]]
 
     @field_validator("name")
     @classmethod
@@ -158,14 +163,14 @@ class Contact(
 
     @field_validator("tags")
     @classmethod
-    def tags_are_scalars(cls, v: Optional[list]) -> Optional[list]:
+    def tags_are_scalars(cls, v: list | None) -> list | None:
         if v is None:
             return v
         cleaned = [str(t).strip() for t in v if str(t).strip()]
         return cleaned
 
     @property
-    def age(self) -> Optional[int]:
+    def age(self) -> int | None:
         """Age in whole years, or ``None`` without a birthday.
 
         Computed rather than stored: it changes every year without anything
@@ -174,8 +179,10 @@ class Contact(
         if self.birthday is None:
             return None
         today = datetime.now().date()
-        return today.year - self.birthday.year - (
-            (today.month, today.day) < (self.birthday.month, self.birthday.day)
+        return (
+            today.year
+            - self.birthday.year
+            - ((today.month, today.day) < (self.birthday.month, self.birthday.day))
         )
 
     @property
@@ -186,7 +193,9 @@ class Contact(
         return (today.month, today.day) == (self.birthday.month, self.birthday.day)
 
     @classmethod
-    async def find_same_name(cls, name: str, limit: int = 5, exclude_id: int | None = None) -> List["Contact"]:
+    async def find_same_name(
+        cls, name: str, limit: int = 5, exclude_id: int | None = None
+    ) -> list[Contact]:
         """Return contacts whose normalised name matches ``name``.
 
         A hint for the caller, not a guard: duplicate names are legitimate, so
@@ -218,7 +227,7 @@ class Contact(
         keyword: str,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List["Contact"], bool]:
+    ) -> tuple[list[Contact], bool]:
         """Search the caller's contacts across every field a name might hide in.
 
         Returns ``(items, has_more)`` rather than a bare list.  A limit without
@@ -285,20 +294,22 @@ class Contact(
         cls,
         page: int = 1,
         page_size: int = 20,
-        company: Optional[str] = None,
-        tag: Optional[str] = None,
-        favorite: Optional[bool] = None,
-        keyword: Optional[str] = None,
+        company: str | None = None,
+        tag: str | None = None,
+        favorite: bool | None = None,
+        keyword: str | None = None,
         sort_by: str = "name_normalized",
         sort_order: str = "asc",
-    ) -> tuple[List["Contact"], int, int, int]:
+    ) -> tuple[list[Contact], int, int, int]:
         q = cls.query()
 
         if company is not None:
             q = q.where(cls.c.company == company)
         if favorite is not None:
-            q = q.where(cls.c.is_favorite.is_true()) if favorite else q.where(
-                cls.c.is_favorite.is_false()
+            q = (
+                q.where(cls.c.is_favorite.is_true())
+                if favorite
+                else q.where(cls.c.is_favorite.is_false())
             )
         if keyword:
             pattern = f"%{keyword}%"
@@ -323,7 +334,9 @@ class Contact(
             # escaping the stored text form uses, so a tag containing a quote or
             # a backslash still matches exactly.
             needle = json.dumps(tag, ensure_ascii=False)
-            q = q.where(cls.c.tags.cast("TEXT").ilike(f"%{needle}%"))
+            q = q.where(
+                cls.c.tags.cast(TextType(cls.backend().dialect)).ilike(f"%{needle}%")
+            )
 
         total = await q.count()
 

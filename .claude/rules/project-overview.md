@@ -42,7 +42,7 @@ Every operation resolves a token to exactly one user before touching data:
 
 The SDK's `AuthContextMiddleware` validates the header and publishes the result
 on a request-scoped ContextVar; the CLI binds the same value explicitly. Both
-are read by `identity.current_user_id()`, which is the only place identity is
+are read by `identity.current_subject()`, which is the only place identity is
 obtained. Tokens are opaque random strings stored as SHA-256 digests; they are
 revoked, never deleted.
 

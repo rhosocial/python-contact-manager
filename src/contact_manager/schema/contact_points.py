@@ -2,7 +2,8 @@
 
 ``ON DELETE CASCADE`` from ``cm_contacts``: a contact point is a child collection
 with no independent meaning, so once the contact is gone the phone numbers are
-garbage rather than history.  Same reasoning as ``api_token_scopes`` → ``api_tokens``.
+garbage rather than history.  Same reasoning as any child collection: once the
+parent is gone the rows have no independent meaning.
 The cost is that a removed phone number cannot be recovered; adding
 ``deleted_at`` and switching to ``RESTRICT`` is the change to make if that ever
 matters.
@@ -20,14 +21,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from rhosocial.activerecord.backend.expression import CreateTableExpression
-from rhosocial.activerecord.backend.expression.statements import ReferentialAction
+from rhosocial.activerecord.backend.expression.objects import Table
+from rhosocial.activerecord.backend.expression.statements import (
+    CreateTableStatement,
+    ReferentialAction,
+)
 
 from ..models import ContactPoint
 from ..tables import CONTACT_POINTS
 from ._column import TIMESTAMP, column
 from .contacts import TABLE_NAME as CONTACTS_TABLE
-from .users import TABLE_NAME as USERS_TABLE
 
 if TYPE_CHECKING:
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
@@ -35,7 +38,7 @@ if TYPE_CHECKING:
 TABLE_NAME = CONTACT_POINTS
 
 
-def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
+def create_table_expression(dialect: SQLDialectBase) -> CreateTableStatement:
     """Build ``CREATE TABLE IF NOT EXISTS cm_contact_points``."""
     columns = [
         column(
@@ -47,10 +50,8 @@ def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
         column(
             dialect,
             "user_id",
-            "INTEGER",
+            "VARCHAR(255)",
             not_null=True,
-            references=(USERS_TABLE, "id"),
-            on_delete=ReferentialAction.RESTRICT,
         ),
         column(
             dialect,
@@ -71,9 +72,9 @@ def create_table_expression(dialect: "SQLDialectBase") -> CreateTableExpression:
         column(dialect, "updated_at", TIMESTAMP, not_null=True),
     ]
 
-    return CreateTableExpression(
+    return CreateTableStatement(
         dialect=dialect,
-        table=TABLE_NAME,
+        table=Table(dialect, TABLE_NAME),
         columns=columns,
         if_not_exists=True,
     )
