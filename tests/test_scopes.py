@@ -393,7 +393,7 @@ async def test_console_mode_promises_the_shared_issuer_and_full_vocabulary():
 
     endpoint = CONSOLE.jwks_endpoint()
     cache = AsyncJwksCache(endpoint, fetch=_unreachable)
-    source = CredentialSources.from_identity(CONSOLE, jwks=cache)
+    source = CredentialSources.with_cache(CONSOLE, cache)
     capture = await _get(PRM_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER, source=source).app())
 
     assert capture.status == 200

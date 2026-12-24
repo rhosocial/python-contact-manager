@@ -35,7 +35,11 @@ from rhosocial.agentplane.security.credentials import CredentialSource
 from rhosocial.agentplane.security.verifier import resolve_for_sdk
 
 from contact_manager.config import IdentityConfig
-from contact_manager.errors import ContactManagerError, Unauthenticated
+from contact_manager.errors import (
+    ConfigurationError,
+    ContactManagerError,
+    Unauthenticated,
+)
 from contact_manager.models.token import ApiToken, hash_token
 from contact_manager.models.user import User
 
@@ -201,22 +205,46 @@ class CredentialSources:
     """
 
     @staticmethod
-    def from_identity(identity: IdentityConfig, *, jwks: Any | None = None) -> CredentialSource:
+    def from_identity(identity: IdentityConfig) -> CredentialSource:
         """The credential source the selected identity system names.
 
-        ``jwks`` injects a key cache (a test's fake fetch); ``None`` builds the
-        real ``AsyncJwksCache`` over the issuer's endpoint.  The imports live in
-        the agentplane branch so a local deployment does not pay for PyJWT and
-        the JWKS machinery on every process start.
+        ``local`` mode needs nothing beyond its own token table.  ``agentplane``
+        mode is built over the endpoint :meth:`IdentityConfig.jwks_endpoint`
+        publishes: the endpoint is configuration, so it arrives with the
+        identity instead of being defaulted here.  The import lives in this
+        branch so a local deployment does not pay for the JWKS machinery on
+        every process start.
         """
         if not identity.is_console:
             return ApiTokenCredentialSource()
-        from rhosocial.agentplane.security import AsyncJwksCache, JwtTokenVerifier
-
         endpoint = identity.jwks_endpoint()
         if endpoint is None:  # pragma: no cover - IdentityConfig guarantees one
             raise ValueError("an agentplane identity needs a JWKS endpoint")
-        cache = jwks if jwks is not None else AsyncJwksCache(endpoint)
+        from rhosocial.agentplane.security import AsyncJwksCache
+
+        return CredentialSources.with_cache(identity, AsyncJwksCache(endpoint))
+
+    @staticmethod
+    def with_cache(identity: IdentityConfig, cache: Any) -> CredentialSource:
+        """The console verifier over a given key cache.
+
+        ``cache`` is a required argument, never defaulted: a deployment gets the
+        cache :meth:`from_identity` builds over its published endpoint, and a
+        test injects a fake fetch.  There is no "build one for me" default here,
+        because that would put a second decision about where keys come from
+        outside the configuration module.
+
+        A ``local`` identity has no keys to fetch, so asking for a verifier over
+        a cache is a configuration mistake rather than something to answer with
+        a token-table source.
+        """
+        if not identity.is_console:
+            raise ConfigurationError(
+                "a local identity verifies its own tokens against cm_api_tokens; "
+                "there is no JWKS cache to wrap"
+            )
+        from rhosocial.agentplane.security import JwtTokenVerifier
+
         return JwtTokenVerifier(
             cache,
             issuer=str(identity.issuer),

@@ -256,6 +256,16 @@ def get_pool_config() -> "PoolConfigValues":
         raise DatabaseError(f"Invalid CONTACT_POOL_MIN/MAX: {e}") from e
 
 
+def apply_cli_defaults() -> None:
+    """Defaults a CLI process wants, applied before anything reads them.
+
+    A CLI invocation is short-lived and uses one connection, so pool warmup
+    would only cost an extra connect.  ``setdefault`` rather than assignment:
+    an operator who set ``CONTACT_POOL_MIN`` keeps their value.
+    """
+    os.environ.setdefault("CONTACT_POOL_MIN", "0")
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     """Everything needed to expose the MCP server over Streamable HTTP."""
@@ -321,6 +331,43 @@ def get_server_config() -> ServerConfig:
         allowed_hosts=_split_list(os.environ.get("CONTACT_ALLOWED_HOSTS", "")),
         allowed_origins=_split_list(os.environ.get("CONTACT_ALLOWED_ORIGINS", "")),
     )
+
+
+def get_worker_count() -> int:
+    """Uvicorn worker processes. One worker is a single event loop on one core.
+
+    ``CONTACT_WORKERS`` raises that ceiling; each worker opens its own pool, so
+    the server needs ``workers * CONTACT_POOL_MAX`` connections in total.
+    """
+    _ensure_env_loaded()
+    try:
+        workers = int(os.environ.get("CONTACT_WORKERS", "1"))
+    except ValueError:
+        workers = 1
+    return max(1, workers)
+
+
+def get_uvicorn_log_level() -> str:
+    """The uvicorn log level, ``CONTACT_UVICORN_LOG_LEVEL``.
+
+    Separate from ``CONTACT_LOG_LEVEL``: this one is uvicorn's own setting, read
+    before the process serves anything, and it has to be a level uvicorn knows
+    rather than the name :func:`configure_logging` would resolve.
+    """
+    _ensure_env_loaded()
+    return os.environ.get("CONTACT_UVICORN_LOG_LEVEL", "warning")
+
+
+def get_deploy_environment(overrides: dict[str, str]) -> dict[str, str]:
+    """This process's environment with the deployment's coordinates overlaid.
+
+    A child process needs what this process inherited (``PATH``, locale, proxy
+    settings) *and* the connection coordinates parsed from this service's own
+    configuration, which the caller passes as ``overrides``.  Expanded here so
+    an environment read stays in the one module that owns configuration.
+    """
+    _ensure_env_loaded()
+    return {**os.environ, **overrides}
 
 
 # ── Identity ─────────────────────────────────────────────────────────────────

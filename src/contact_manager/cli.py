@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from datetime import date
 from pathlib import Path
@@ -29,7 +28,12 @@ from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
-from .config import configure_logging, get_identity_config, get_token
+from .config import (
+    apply_cli_defaults,
+    configure_logging,
+    get_identity_config,
+    get_token,
+)
 from .db import close_pool, connection, create_pool
 from .errors import (
     AccountClosed,
@@ -1148,7 +1152,7 @@ async def _run(args: argparse.Namespace) -> None:
 def main() -> None:
     # A CLI process is short-lived and uses one connection, so pool warmup
     # would only cost an extra connect.
-    os.environ.setdefault("CONTACT_POOL_MIN", "0")
+    apply_cli_defaults()
     # Before anything else: the ORM logs every statement at DEBUG, and those
     # lines would land on the same stream as the JSON envelope.
     configure_logging()

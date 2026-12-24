@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from contextlib import asynccontextmanager
 from datetime import date
@@ -53,6 +52,8 @@ from .config import (
     configure_logging,
     get_identity_config,
     get_server_config,
+    get_uvicorn_log_level,
+    get_worker_count,
 )
 from .credentials import CredentialSources
 from .db import close_pool, connection, create_pool
@@ -95,15 +96,6 @@ class _ProcessState:
 
 
 STATE = _ProcessState()
-
-
-def worker_count() -> int:
-    """Uvicorn worker processes. One worker is a single event loop on one core."""
-    try:
-        workers = int(os.environ.get("CONTACT_WORKERS", "1"))
-    except ValueError:
-        workers = 1
-    return max(1, workers)
 
 
 @asynccontextmanager
@@ -939,7 +931,7 @@ def run_server() -> None:
     server needs is ``workers * pool_max``.
     """
     server_config = get_server_config()
-    workers = worker_count()
+    workers = get_worker_count()
 
     import uvicorn
 
@@ -952,7 +944,7 @@ def run_server() -> None:
             host=server_config.bind_host,
             port=server_config.bind_port,
             workers=workers,
-            log_level=os.environ.get("CONTACT_UVICORN_LOG_LEVEL", "warning"),
+            log_level=get_uvicorn_log_level(),
         )
     else:
         uvicorn.run(
