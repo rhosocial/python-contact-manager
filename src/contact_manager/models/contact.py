@@ -20,7 +20,7 @@ from typing import Annotated, ClassVar, List, Optional
 from pydantic import Field, field_validator
 from rhosocial.activerecord.base.field_proxy import FieldProxy
 from rhosocial.activerecord.base.fields import DerivedField
-from rhosocial.activerecord.backend.expression.core import Literal, Subquery
+from rhosocial.activerecord.backend.expression import Parameter, Subquery
 from rhosocial.activerecord.backend.expression.functions.array import array_agg
 from rhosocial.activerecord.backend.expression.functions.json import json_build_object
 from rhosocial.activerecord.field.soft_delete import DefaultAsyncSoftDeleteMixin
@@ -63,7 +63,7 @@ def _point_list(dialect) -> Subquery:
     them in does not matter — unlike an aggregate spread across several parallel
     arrays, where an unspecified order would silently mis-pair columns.
 
-    The ``kind``/``value``/... keys go in as ``Literal(..., inline_literals=True)``.
+    The ``kind``/``value``/... keys go in as ``Parameter(..., inline=True)``.
     Passed as bare strings the ORM renders them as *bound parameters*, and
     ``json_build_object`` is declared ``VARIADIC "any"``, so PostgreSQL fails the
     whole statement with ``could not determine data type of parameter $1``.
@@ -77,15 +77,15 @@ def _point_list(dialect) -> Subquery:
                 dialect,
                 json_build_object(
                     dialect,
-                    Literal(dialect, "id", inline_literals=True),
+                    Parameter(dialect, "id", inline=True),
                     ContactPoint.c.id,
-                    Literal(dialect, "kind", inline_literals=True),
+                    Parameter(dialect, "kind", inline=True),
                     ContactPoint.c.kind,
-                    Literal(dialect, "value", inline_literals=True),
+                    Parameter(dialect, "value", inline=True),
                     ContactPoint.c.value,
-                    Literal(dialect, "label", inline_literals=True),
+                    Parameter(dialect, "label", inline=True),
                     ContactPoint.c.label,
-                    Literal(dialect, "is_primary", inline_literals=True),
+                    Parameter(dialect, "is_primary", inline=True),
                     ContactPoint.c.is_primary,
                 ),
             )
@@ -116,10 +116,14 @@ class Contact(
     instead, and ``create_contact`` surfaces them as ``possible_duplicates``.
     """
 
-    __table_name__ = CONTACTS
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"
     __query_class__ = UserScopedQuery
     __jsonb_list_fields__ = _JSON_LIST_FIELDS
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return CONTACTS
 
     __search_source__ = "name"
     __search_normalized__ = "name_normalized"

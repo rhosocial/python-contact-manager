@@ -29,10 +29,11 @@ src/contact_manager/
 │   ├── token.py    # ApiToken + ApiTokenScope
 │   ├── contact.py  # Contact
 │   └── contact_point.py  # ContactPoint
-├── schema/         # hand-written PostgreSQL DDL (IF NOT EXISTS; no migrations)
-│   ├── _column.py  # column() / create_index() helpers
-│   ├── users.py  tokens.py  contacts.py  contact_points.py
-│   └── __init__.py # create_all() / drop_all()
+├── schema/         # PostgreSQL DDL as named queries (IF NOT EXISTS; no migrations)
+│   ├── _column.py  # ColumnClauses / StatementClauses builders
+│   ├── queries.py  # one named expression per statement (CLI-executable)
+│   ├── migrations.py # CreateSchema: applies them in order
+│   └── __init__.py # ordering metadata + programmatic apply for tests
 ├── vcard/          # RFC 6350 import/export: text codec, property/card, mapper, service
 ├── manifest.py     # AppManifest published at /.well-known/agent-app.json
 ├── mcp_server.py   # Streamable HTTP MCP server

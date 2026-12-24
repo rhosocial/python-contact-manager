@@ -1,113 +1,129 @@
-"""PostgreSQL DDL for every table.
+# src/contact_manager/schema/__init__.py
+"""The contact-manager schema, ordered.
 
-Order matters: foreign keys are declared inline, so a referenced table has to
-exist before the one pointing at it.
+The statements themselves are defined once, in
+:mod:`contact_manager.schema.queries`, as the named queries the backend CLI
+executes.  What lives here is the order they have to be applied in: a foreign
+key is declared inline, so a referenced table has to exist first, and drops go
+the other way so no statement relies on ``CASCADE``.
 
-Everything is ``IF NOT EXISTS``.  There is no migration path: the DDL is the
-schema, and a database carrying an older shape is not something this project
-upgrades in place.
-
-Every name is imported from :mod:`contact_manager.tables`, so the DDL and the
-models cannot drift, and both stay inside the ``cm_`` namespace that keeps this
+Every name comes from :mod:`contact_manager.tables`, so the DDL and the models
+cannot drift, and both stay inside the ``cm_`` namespace that keeps this
 service's tables disjoint from another service's in a shared database.
+
+``create_all`` / ``drop_all`` are the programmatic form of the same named
+queries, for tests and CI.  The server does not call them: provisioning is the
+released deploy step (``contact-manager-setup-db``), so a running process never
+writes DDL.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..tables import (
-    CONTACTS,
-    CONTACT_POINTS,
-    IX_API_TOKEN_SCOPES_SCOPE,
-    IX_API_TOKENS_USER,
-    IX_CONTACT_POINTS_CONTACT,
-    IX_CONTACT_POINTS_USER,
-    IX_CONTACT_POINTS_USER_KIND,
-    IX_CONTACTS_USER,
-    IX_CONTACTS_USER_DELETED,
-    IX_CONTACTS_USER_NAME,
-    USERS,
-)
-from ._column import create_index, drop_table
-from .contact_points import create_table_expression as create_contact_points_expression
-from .contacts import create_table_expression as create_contacts_expression
-from .tokens import (
-    SCOPES_TABLE,
-    TOKENS_TABLE,
-    create_token_scopes_expression,
-    create_tokens_expression,
-)
-from .users import create_table_expression as create_users_expression
+from rhosocial.activerecord.backend.named_expression import resolve_named_expression
+from rhosocial.activerecord.backend.options import ExecutionOptions
+from rhosocial.activerecord.backend.schema import StatementType
 
-if TYPE_CHECKING:
-    from rhosocial.activerecord.backend.impl.postgres.backend.async_backend import (
+from ..tables import API_TOKEN_SCOPES, API_TOKENS, CONTACT_POINTS, CONTACTS, USERS
+from .queries import (
+    create_contact_points_contact_index,
+    create_contact_points_table,
+    create_contact_points_user_index,
+    create_contact_points_user_kind_index,
+    create_contacts_table,
+    create_contacts_user_deleted_index,
+    create_contacts_user_index,
+    create_contacts_user_name_index,
+    create_token_scopes_scope_index,
+    create_token_scopes_table,
+    create_tokens_table,
+    create_tokens_user_index,
+    create_users_table,
+    drop_contact_points_table,
+    drop_contacts_table,
+    drop_token_scopes_table,
+    drop_tokens_table,
+    drop_users_table,
+)
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from rhosocial.activerecord.backend.impl.postgres.backend import (
         AsyncPostgresBackend,
     )
 
-#: ``(table name, factory)`` in dependency order.  A referenced table has to
+
+class NamedQuery:
+    """How the resolver, the CLI and the tests address one named query."""
+
+    @staticmethod
+    def qualified(function: Any) -> str:
+        """The dotted name of *function*, as the CLI would be given it."""
+        return f"{function.__module__}.{function.__qualname__}"
+
+    @staticmethod
+    async def apply(backend: "AsyncPostgresBackend", function: Any) -> None:
+        """Resolve the query against the backend's dialect and execute it."""
+        statement = resolve_named_expression(
+            NamedQuery.qualified(function), backend.dialect
+        )
+        await backend.execute(
+            *statement.to_sql(),
+            options=ExecutionOptions(stmt_type=StatementType.DDL),
+        )
+
+
+#: ``(table name, named query)`` in dependency order.  A referenced table has to
 #: exist before the one pointing at it.
 TABLE_EXPRESSIONS: tuple[tuple[str, Any], ...] = (
-    (USERS, create_users_expression),
-    (TOKENS_TABLE, create_tokens_expression),
-    (SCOPES_TABLE, create_token_scopes_expression),
-    (CONTACTS, create_contacts_expression),
-    (CONTACT_POINTS, create_contact_points_expression),
+    (USERS, create_users_table),
+    (API_TOKENS, create_tokens_table),
+    (API_TOKEN_SCOPES, create_token_scopes_table),
+    (CONTACTS, create_contacts_table),
+    (CONTACT_POINTS, create_contact_points_table),
 )
 
-#: Indexes are standalone statements — CREATE TABLE rejects inline ones.
-#:
-#: Every index name is ``cm_``-prefixed because index names are schema-global in
-#: PostgreSQL.  Constraint names are table-scoped, which is why the constraints
-#: above are left anonymous for the server to name.
-#:
-#: ``ix_cm_contact_points_user_kind`` carries ``kind`` but not ``value``: a
-#: ``%keyword%`` ILIKE cannot use a btree index at all, so indexing the searched
-#: column for equality would not help, and adding it would imply a selectivity
-#: that does not exist.  See the trigram recipe in ``.claude/rules``.
+#: Indexes are standalone statements: PostgreSQL's planner suggests the split
+#: ``CREATE TABLE`` / ``CREATE INDEX`` layout, and the statement refuses an
+#: inline index on that layout.
 INDEX_EXPRESSIONS = (
-    lambda d: create_index(d, IX_API_TOKENS_USER, TOKENS_TABLE, ["user_id"]),
-    lambda d: create_index(d, IX_API_TOKEN_SCOPES_SCOPE, SCOPES_TABLE, ["scope"]),
-    lambda d: create_index(d, IX_CONTACTS_USER, CONTACTS, ["user_id"]),
-    lambda d: create_index(
-        d, IX_CONTACTS_USER_NAME, CONTACTS, ["user_id", "name_normalized"]
-    ),
-    lambda d: create_index(
-        d, IX_CONTACTS_USER_DELETED, CONTACTS, ["user_id", "deleted_at"]
-    ),
-    lambda d: create_index(
-        d, IX_CONTACT_POINTS_USER, CONTACT_POINTS, ["user_id"]
-    ),
-    lambda d: create_index(
-        d, IX_CONTACT_POINTS_CONTACT, CONTACT_POINTS, ["contact_id"]
-    ),
-    lambda d: create_index(
-        d,
-        IX_CONTACT_POINTS_USER_KIND,
-        CONTACT_POINTS,
-        ["user_id", "kind"],
-    ),
+    create_tokens_user_index,
+    create_token_scopes_scope_index,
+    create_contacts_user_index,
+    create_contacts_user_name_index,
+    create_contacts_user_deleted_index,
+    create_contact_points_user_index,
+    create_contact_points_contact_index,
+    create_contact_points_user_kind_index,
 )
 
 #: Children before parents, so no statement has to rely on ``CASCADE``.
 DROP_ORDER = (
     CONTACT_POINTS,
     CONTACTS,
-    SCOPES_TABLE,
-    TOKENS_TABLE,
+    API_TOKEN_SCOPES,
+    API_TOKENS,
     USERS,
+)
+
+#: ``(table name, named query)`` in :data:`DROP_ORDER` order.
+DROP_EXPRESSIONS: tuple[tuple[str, Any], ...] = (
+    (CONTACT_POINTS, drop_contact_points_table),
+    (CONTACTS, drop_contacts_table),
+    (API_TOKEN_SCOPES, drop_token_scopes_table),
+    (API_TOKENS, drop_tokens_table),
+    (USERS, drop_users_table),
 )
 
 
 async def create_all(backend: "AsyncPostgresBackend") -> list[str]:
     """Create every table and index if absent.  Returns the table names."""
-    dialect = backend.dialect
     created: list[str] = []
     for name, factory in TABLE_EXPRESSIONS:
-        await backend.execute(*factory(dialect).to_sql())
+        await NamedQuery.apply(backend, factory)
         created.append(name)
     for factory in INDEX_EXPRESSIONS:
-        await backend.execute(*factory(dialect).to_sql())
+        await NamedQuery.apply(backend, factory)
     return created
 
 
@@ -117,9 +133,8 @@ async def drop_all(backend: "AsyncPostgresBackend") -> None:
     Only ever touches ``cm_``-prefixed tables.  The database may be shared with
     another service, and dropping its tables would destroy its data.
     """
-    dialect = backend.dialect
-    for name in DROP_ORDER:
-        await backend.execute(*drop_table(dialect, name).to_sql())
+    for _name, factory in DROP_EXPRESSIONS:
+        await NamedQuery.apply(backend, factory)
 
 
 __all__ = ["create_all", "drop_all"]

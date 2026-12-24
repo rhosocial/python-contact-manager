@@ -3,14 +3,16 @@
 ## Table and index names
 
 Never write a table or index name out by hand. Every name comes from
-`src/contact_manager/tables.py`, which the model (`__table_name__`) and the DDL
-(`schema/*.py`) both import.
+`src/contact_manager/tables.py`, which the model (`table_name()`) and the DDL
+(`schema/queries.py`) both import.
 
 ```python
 from ..tables import CONTACTS
 
 class Contact(...):
-    __table_name__ = CONTACTS
+    @classmethod
+    def table_name(cls) -> str:
+        return CONTACTS
 ```
 
 A typo in either the model or the DDL is silent at import time and only surfaces
@@ -35,9 +37,13 @@ from .models import Contact
 ```python
 class MyModel(UserOwnedMixin, JsonbListMixin,
               DefaultTimestampMixin, DefaultAsyncSoftDeleteMixin, AsyncActiveRecord):
-    __table_name__ = MY_TABLE          # from tables.py
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"              # single column; "id" is an Optional[int]
     __query_class__ = UserScopedQuery   # only if it is owned by a user
+
+    @classmethod
+    def table_name(cls) -> str:
+        return MY_TABLE                 # from tables.py
+
     id: Optional[int] = None
     # ... fields
 ```
@@ -125,7 +131,7 @@ Two things about that pattern, both found by running it:
 - `array_agg` over zero rows returns `NULL`, so the derived value is `None`, not
   `[]`. Guard at the tool boundary.
 - `json_build_object`'s string keys must be passed as
-  `Literal(dialect, "key", inline_literals=True)`. Passed as bare strings the ORM
+  `Parameter(dialect, "key", inline=True)`. Passed as bare strings the ORM
   binds them as parameters, the function is `VARIADIC "any"`, and PostgreSQL
   fails with `could not determine data type of parameter $1`.
 
@@ -158,7 +164,7 @@ quotes are what make it exact — the text form of a JSONB array is
 `friendship`.  `json.dumps` reproduces the same escaping, so a tag containing a
 quote or backslash still matches exactly.
 
-## Derived fields: `Literal(..., inline_literals=True)`
+## Derived fields: `Parameter(..., inline=True)`
 
 `json_build_object`'s string arguments are rendered as **bound parameters**, and
 the function is declared `VARIADIC "any"`, so PostgreSQL cannot infer a type for
@@ -167,9 +173,13 @@ parameter $1`.  The keys have to be inlined:
 
 ```python
 json_build_object(dialect,
-    Literal(dialect, "id", inline_literals=True),    Point.c.id,
-    Literal(dialect, "kind", inline_literals=True),  Point.c.kind)
+    Parameter(dialect, "id", inline=True),    Point.c.id,
+    Parameter(dialect, "kind", inline=True),  Point.c.kind)
 ```
+
+`Parameter` is the one node that decides, per position, whether a value becomes
+a bound placeholder or escaped SQL text; `inline=True` is the second.  It
+replaced the old `Literal(..., inline_literals=True)`, which no longer exists.
 
 ## Hard delete is not available on a soft-deleting model
 
@@ -243,21 +253,31 @@ was not changed. No `is_new` check is needed for that.
 ## DDL / Schema Setup
 
 Schema creation is **not** exposed in MCP/CLI tools (it would be a privilege
-escalation). Use the standalone script:
+escalation), and the running service never writes DDL: provisioning is a deploy
+step. Use the standalone script:
 
 ```bash
 contact-manager-setup-db
 ```
 
-It runs `schema.create_all()`. DDL is hand-written in `schema/`, one module per
-table; `rhosocial-activerecord` no longer renders DDL from a model.
+It hands the work to the PostgreSQL backend CLI, which is also usable directly:
 
-There is no migration path. Every statement is `IF NOT EXISTS`, and a database
-carrying an older shape is not upgraded in place.
+```bash
+python -m rhosocial.activerecord.backend.impl.postgres named-migration \
+    contact_manager.schema.migrations.CreateSchema --direction up
+```
 
-Indexes must be standalone `CreateIndexExpression` statements — the formatter
-rejects them inside `CREATE TABLE` with `UnsupportedFeatureError`
-(`dialect/mixins/ddl_table.py:613-620`).
+The statements are the named queries in `schema/queries.py`: plain functions
+that take the dialect and return typed PostgreSQL DDL, addressable one by one
+through `named-expression <module>.<function>`. `schema/migrations.py` orders
+them, and `schema/__init__.py` exposes the same definitions to the tests through
+`resolve_named_expression`, so the schema is written down once.
+
+There is no migration path. Every CREATE is `IF NOT EXISTS` and every DROP is
+`IF EXISTS`, and a database carrying an older shape is not upgraded in place.
+
+Indexes are standalone `CreateIndexStatement`s: PostgreSQL's planner suggests the
+split layout, and an inline index is refused on it.
 
 `ON DELETE` follows the nature of the relationship, not a single rule: columns
 pointing at `cm_users` use `RESTRICT` (the row carries its own data, deleting the
@@ -265,13 +285,14 @@ account must not silently destroy it); `cm_contact_points.contact_id` and
 `cm_api_token_scopes.api_token_id` use `CASCADE` (a child collection with no
 independent meaning).
 
-## Column type constraints
+## Column types
 
-`dialect.parse_type()` accepts every type used in `schema/`, verified against
-PostgreSQL 18.6: `TIMESTAMP WITH TIME ZONE`, `DATE`, `SERIAL`, `INTEGER`,
-`BOOLEAN`, `VARCHAR(n)`, `TEXT`, `JSONB`, `CHAR(64)`, `SMALLINT`,
-`NUMERIC(p,s)`. A `DATE` column round-trips to `datetime.date`, so
-`cm_contacts.birthday` is `DATE` and not a `TIMESTAMPTZ` standing in for it.
+Column types are the expression-layer *typed* nodes — `PostgresSerialType`,
+`VarCharType(length=...)`, `CharType(length=...)`, `TextType`, `DateType`,
+`BooleanType`, `TimestampTzType`, `JsonBType` — bound to the dialect in
+`schema/queries.py`. The dialect's `parse_type()` is gone: storage is declared,
+not parsed from a string. A `DATE` column round-trips to `datetime.date`, so
+`cm_contacts.birthday` is `DateType` and not a `TIMESTAMPTZ` standing in for it.
 
 ## Trigram index (recipe, verified, currently unused)
 
@@ -281,18 +302,19 @@ left to be rediscovered:
 
 ```python
 await backend.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")   # the one raw string
-ix = CreateIndexExpression(
-    dialect, "ix_cm_contact_points_value_trgm", CONTACT_POINTS,
-    [RawSQLExpression(dialect, "value gin_trgm_ops")],
+ix = CreateIndexStatement(
+    dialect, index=Index(dialect, "ix_cm_contact_points_value_trgm"),
+    table=Table(dialect, CONTACT_POINTS),
+    columns=[RawSQL(dialect, "value gin_trgm_ops")],
     index_type="gin", if_not_exists=True,
 )
 await backend.execute(*ix.to_sql())
 ```
 
-`CreateIndexExpression.columns` accepts `ToSQLProtocol`, not just `str`, which is
+`CreateIndexStatement.columns` accepts `BaseExpression`, not just `str`, which is
 what makes the opclass expressible. The statement also supports
 `where` (partial), `include` and `concurrent`. `schema/_column.py`'s
-`create_index()` helper currently takes only `list[str]` and exposes no
+`StatementClauses.create_index()` currently takes only `list[str]` and exposes no
 `index_type`; widening it is part of adding this.
 
 ## Backend Configuration
@@ -307,7 +329,7 @@ Always go through `db.create_pool()` and `db.connection()`:
 ```python
 pool = await create_pool()
 async with connection(pool) as backend:
-    await create_all(backend)
+    ...
 ```
 
 The Postgres backend keeps a single connection and its transaction state is

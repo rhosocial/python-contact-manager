@@ -12,6 +12,7 @@ from datetime import date
 
 import pytest
 from pydantic import ValidationError
+from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 
 from contact_manager.auth import TOOL_SCOPES
 from contact_manager.errors import Unauthenticated
@@ -27,7 +28,14 @@ from contact_manager.models import (
     normalize_name,
     pinyin_search_key,
 )
-from contact_manager.schema import DROP_ORDER, INDEX_EXPRESSIONS, TABLE_EXPRESSIONS
+from contact_manager.schema import (
+    DROP_ORDER,
+    INDEX_EXPRESSIONS,
+    NamedQuery,
+    TABLE_EXPRESSIONS,
+)
+from contact_manager.schema.migrations import CreateSchema
+from contact_manager.schema.queries import CREATE_STATEMENTS
 from contact_manager.tables import ALL_TABLES, TABLE_PREFIX
 
 
@@ -147,6 +155,30 @@ def test_contact_points_cascade_from_contacts(offline_backend):
     )
     assert 'REFERENCES "cm_contacts"("id") ON DELETE CASCADE' in sql
     assert 'REFERENCES "cm_users"("id") ON DELETE RESTRICT' in sql
+
+
+def test_named_queries_resolve_by_their_dotted_name(offline_backend):
+    """The CLI addresses these by name; the tests must render the same objects."""
+    for _name, factory in TABLE_EXPRESSIONS:
+        statement = resolve_named_expression(
+            NamedQuery.qualified(factory), offline_backend.dialect
+        )
+        assert statement.to_sql() == factory(offline_backend.dialect).to_sql()
+
+
+def test_migration_applies_the_same_named_queries(offline_backend):
+    """Provisioning is the ordered list, not a second copy of the schema."""
+    applied: list = []
+
+    class _ApplyRecorder:
+        dialect = offline_backend.dialect
+
+        def apply(self, expressions) -> None:
+            applied.extend(expressions)
+
+    CreateSchema().up(_ApplyRecorder())
+    assert len(applied) == len(CREATE_STATEMENTS)
+    assert all(statement.to_sql()[0] for statement in applied)
 
 
 # ── Name normalisation ───────────────────────────────────────────────────────

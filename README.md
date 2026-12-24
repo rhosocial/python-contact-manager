@@ -227,7 +227,7 @@ src/contact_manager/
 ├── identity.py     # current_user_id()，身份唯一出口
 ├── auth.py         # SDK TokenVerifier 薄适配器 + TOOL_SCOPES
 ├── models/         # base.py / user.py / token.py / contact.py / contact_point.py
-├── schema/         # _column.py / users.py / tokens.py / contacts.py / contact_points.py
+├── schema/         # queries.py（命名查询）/ migrations.py / _column.py
 ├── vcard/          # RFC 6350 互操作：text.py / property.py / card.py / values.py / mapping.py / service.py
 ├── manifest.py     # /.well-known/agent-app.json 的 Pydantic 契约
 ├── mcp_server.py   # Streamable HTTP

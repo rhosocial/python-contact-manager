@@ -243,8 +243,12 @@ class UserAccountMixin:
 class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
     """Account holder.  Readable across users by design — see the module docstring."""
 
-    __table_name__ = USERS
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return USERS
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
