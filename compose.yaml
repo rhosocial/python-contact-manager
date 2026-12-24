@@ -3,10 +3,10 @@
 #   docker compose up -d --build
 #   docker compose run --rm app contact-manager user open --username alice
 #
-# The `migrate` service exists because CONTACT_AUTO_MIGRATE=0 is baked into the
-# image: replicas boot at the same time, and every one of them issuing CREATE
-# TABLE IF NOT EXISTS against the same tables contends on the same locks.  Schema
-# changes are a deploy step, so it runs here, once, before the server starts.
+# The `migrate` service exists because provisioning is a deploy step: replicas
+# boot at the same time, and every one of them issuing CREATE TABLE IF NOT EXISTS
+# against the same tables contends on the same locks.  The service runs the named
+# migration once, through the PostgreSQL backend CLI, before the server starts.
 #
 # This file provisions its own `postgres` service, which is the right default for
 # local development.  In production contact-manager shares a database with

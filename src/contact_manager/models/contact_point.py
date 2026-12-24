@@ -59,9 +59,13 @@ class ContactPoint(
     in ``AGENTS.md``.
     """
 
-    __table_name__ = CONTACT_POINTS
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"
     __query_class__ = UserScopedQuery
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return CONTACT_POINTS
 
     c: ClassVar[FieldProxy] = FieldProxy()
 

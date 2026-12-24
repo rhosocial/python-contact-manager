@@ -3,7 +3,7 @@
 Two consumers have to agree on every table name, and neither can be trusted to
 stay in step with the other:
 
-* the model, through ``Model.__table_name__`` (which is what the ORM renders into
+* the model, through ``Model.table_name()`` (which is what the ORM renders into
   every statement it generates), and
 * the DDL in ``schema/``, which builds ``CREATE TABLE`` against the same name.
 
