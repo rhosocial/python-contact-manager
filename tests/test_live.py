@@ -182,7 +182,7 @@ async def test_point_user_id_is_forced(tables, account):
     user, _ = account
     contact = Contact(name="张三")
     await contact.save()
-    point = ContactPoint(contact_id=contact.id, kind="mobile", value="1", user_id=99999)
+    point = ContactPoint(contact_id=contact.id, kind="mobile", value="1", user_id="99999")
     await point.save()
     stored = await ContactPoint.find_one(point.id)
     assert stored.user_id == user.id

@@ -6,6 +6,12 @@ All parameters are named (--key value). No interactive prompts.
 Identity comes from a bearer token (``--token`` / ``CONTACT_TOKEN`` /
 ``CONTACT_TOKEN_FILE``).  The same credential a remote MCP client sends in the
 ``Authorization`` header is accepted here, so one token works on both surfaces.
+
+**This CLI is a standalone-mode surface.**  It authenticates against this
+service's own token table and its management commands provision that table,
+which is why a console deployment (``CONTACT_IDENTITY_SYSTEM=agentplane``) is
+served through the MCP endpoint only: it has no local account row to resolve a
+token against, and no account of its own to create.
 """
 
 from __future__ import annotations
@@ -23,10 +29,11 @@ from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
-from .config import configure_logging, get_token
+from .config import configure_logging, get_identity_config, get_token
 from .db import close_pool, connection, create_pool
 from .errors import (
     AccountClosed,
+    ConfigurationError,
     ContactManagerError,
     Unauthenticated,
     UsernameTaken,
@@ -187,16 +194,17 @@ def _emit(data: dict) -> None:
 
 
 async def _cmd_whoami(args: argparse.Namespace) -> None:
-    user = await User.find_one(current_user_id())
+    user_id = current_user_id()
+    user = await User.find_one(user_id)
     token = current_cli_token()
     granted: list = []
     if token:
         record = await User.resolve_token(token)
         granted = list(record.scope_list or ())
     data = {
-        "user_id": user.id,
-        "username": user.username,
-        "is_active": user.is_active,
+        "user_id": user_id,
+        "username": user.username if user is not None else None,
+        "is_active": user.is_active if user is not None else None,
         "scopes": granted,
         "available_scopes": list(SCOPES),
     }
@@ -864,17 +872,27 @@ def _describe() -> None:
             },
             "user close": {
                 "description": "Management: deactivate an account and revoke all of its tokens. Contacts are kept but become unreachable.",
-                "params": {"id": {"type": "integer", "required": True}},
-                "examples": ["contact-manager user close --id 1"],
+                "params": {
+                    "id": {
+                        "type": "string",
+                        "required": True,
+                        "description": "User ID (UUID)",
+                    }
+                },
+                "examples": ["contact-manager user close --id 3f2b9c1e-..."],
             },
             "token issue": {
                 "description": "Management: mint an extra token for a user",
                 "params": {
-                    "id": {"type": "integer", "required": True},
+                    "id": {
+                        "type": "string",
+                        "required": True,
+                        "description": "User ID (UUID)",
+                    },
                     "scope": {"type": "string", "required": False},
                     "label": {"type": "string", "required": False},
                 },
-                "examples": ["contact-manager token issue --id 1 --label laptop"],
+                "examples": ["contact-manager token issue --id 3f2b9c1e-... --label laptop"],
             },
             "token revoke": {
                 "description": "Management: revoke a token by id",
@@ -883,8 +901,14 @@ def _describe() -> None:
             },
             "token list": {
                 "description": "Management: list tokens. Shows only the first 8 hex characters of each digest, never a token.",
-                "params": {"id": {"type": "integer", "required": False, "description": "Restrict to one user"}},
-                "examples": ["contact-manager token list --id 1"],
+                "params": {
+                    "id": {
+                        "type": "string",
+                        "required": False,
+                        "description": "Restrict to one user (UUID)",
+                    }
+                },
+                "examples": ["contact-manager token list --id 3f2b9c1e-..."],
             },
         },
     }
@@ -1027,14 +1051,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_uopen.set_defaults(func=_cmd_user_open)
 
     p_uclose = user_sub.add_parser("close", help="Deactivate an account and revoke its tokens")
-    p_uclose.add_argument("--id", type=int, required=True)
+    p_uclose.add_argument(
+        "--id", required=True, help="User ID (a UUID in this service's directory)"
+    )
     p_uclose.set_defaults(func=_cmd_user_close)
 
     p_token = sub.add_parser("token", help="Management: token lifecycle")
     token_sub = p_token.add_subparsers(dest="token_command")
 
     p_tissue = token_sub.add_parser("issue", help="Mint an extra token")
-    p_tissue.add_argument("--id", type=int, required=True, help="User ID")
+    p_tissue.add_argument(
+        "--id", required=True, help="User ID (a UUID in this service's directory)"
+    )
     p_tissue.add_argument("--scope", help=f"Comma-separated; one of {', '.join(SCOPES)}")
     p_tissue.add_argument("--label")
     p_tissue.set_defaults(func=_cmd_token_issue)
@@ -1044,7 +1072,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trevoke.set_defaults(func=_cmd_token_revoke)
 
     p_tlist = token_sub.add_parser("list", help="List tokens (digests only)")
-    p_tlist.add_argument("--id", type=int, help="Restrict to one user")
+    p_tlist.add_argument("--id", help="Restrict to one user (UUID)")
     p_tlist.set_defaults(func=_cmd_token_list)
 
     return parser
@@ -1079,6 +1107,24 @@ async def _run(args: argparse.Namespace) -> None:
             )
 
     _ARGS.__dict__.update(vars(args))
+    try:
+        identity = get_identity_config()
+    except ConfigurationError as exc:
+        _err("CONFIG_ERROR", str(exc), EXIT_GENERAL)
+        return
+    if identity.is_console:
+        # Every command below resolves a token against `cm_api_tokens` and reads
+        # the account row that owns it.  A console deployment has neither: its
+        # callers are Keycloak subjects and its identity is the token's `sub`.
+        _err(
+            "STANDALONE_ONLY",
+            "the contact-manager CLI is a standalone-mode surface: it authenticates "
+            "against this service's own token table. This deployment selects "
+            "CONTACT_IDENTITY_SYSTEM=agentplane, so use the MCP endpoint (with the "
+            "session's bearer token) instead.",
+            EXIT_GENERAL,
+        )
+        return
     pool = await _init(args)
     if pool is None:
         return
@@ -1117,6 +1163,8 @@ def main() -> None:
         sys.exit(EXIT_GENERAL)
     except SystemExit:
         raise
+    except ConfigurationError as exc:
+        _err("CONFIG_ERROR", str(exc), EXIT_GENERAL)
     except ContactManagerError as exc:
         _err("CONTACT_MANAGER_ERROR", str(exc), EXIT_GENERAL)
     except DatabaseError as exc:

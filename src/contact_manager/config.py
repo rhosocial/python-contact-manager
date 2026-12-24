@@ -1,18 +1,25 @@
 """Runtime configuration, loaded from environment variables with .env fallback.
 
-Three groups:
+Four groups:
 
 * database connection — ``CONTACT_DB_*``
 * bearer token for local callers — ``CONTACT_TOKEN`` / ``CONTACT_TOKEN_FILE``
 * remote server — ``CONTACT_BIND_*``, ``CONTACT_PUBLIC_URL``
+* identity system — ``CONTACT_IDENTITY_*``
+
+The identity selector is the strict one: ``CONTACT_IDENTITY_SYSTEM`` names
+exactly one system, and supplying the coordinates of the other is an error
+rather than something to ignore.  A process that holds both can be switched
+per request by accident, and no request may choose its own identity system.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from functools import lru_cache
 from dataclasses import dataclass
+from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -23,6 +30,7 @@ from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnecti
 from rhosocial.activerecord.logging.defaults import get_default_logging_config
 from rhosocial.activerecord.logging.formatter import ActiveRecordFormatter
 
+from .errors import ConfigurationError
 
 DB_ENV_VARS = (
     "CONTACT_DB_HOST",
@@ -251,7 +259,6 @@ def get_pool_config() -> "PoolConfigValues":
 @dataclass(frozen=True)
 class ServerConfig:
     """Everything needed to expose the MCP server over Streamable HTTP."""
-
     bind_host: str = "127.0.0.1"
     bind_port: int = 8000
     public_url: str = "http://127.0.0.1:8000"
@@ -303,8 +310,8 @@ def get_server_config() -> ServerConfig:
 
     Nothing here is required to import the package; ``run_server`` is what needs
     them.  ``CONTACT_PUBLIC_URL`` must be the externally reachable URL — it is
-    what gets published as the resource identifier and therefore what access
-    tokens are bound to.
+    what gets published as the resource identifier (see
+    :class:`IdentityConfig`) and therefore what access tokens are bound to.
     """
     _ensure_env_loaded()
     return ServerConfig(
@@ -314,3 +321,215 @@ def get_server_config() -> ServerConfig:
         allowed_hosts=_split_list(os.environ.get("CONTACT_ALLOWED_HOSTS", "")),
         allowed_origins=_split_list(os.environ.get("CONTACT_ALLOWED_ORIGINS", "")),
     )
+
+
+# ── Identity ─────────────────────────────────────────────────────────────────
+#
+# One codebase, two deployment modes.  The names below are the canonical
+# ``<APP>_IDENTITY_*`` block every member of this family reads; only the prefix
+# changes between applications, so an operator moving between them reads the
+# same keys.
+
+#: The mode selector and the coordinates of the ``agentplane`` mode.  Listed as
+#: one tuple because a deployment may set none or all of them, never a subset.
+IDENTITY_ENV_VARS = (
+    "CONTACT_IDENTITY_SYSTEM",
+    "CONTACT_IDENTITY_OAUTH_ISSUER",
+    "CONTACT_IDENTITY_OAUTH_AUDIENCE",
+    "CONTACT_IDENTITY_OAUTH_JWKS_URI",
+    "CONTACT_IDENTITY_RESOURCE",
+)
+
+#: Keys that only exist for the ``agentplane`` mode.  Setting one of them under
+#: ``local`` is a configuration error, not something to ignore: it describes a
+#: console deployment whose tokens this process would not verify.
+OAUTH_ENV_VARS = IDENTITY_ENV_VARS[1:]
+
+#: Keycloak's JWKS lives at this fixed path below the realm; the issuer plus
+#: this suffix is the default, so a console deployment normally names only the
+#: issuer.
+JWKS_PATH = "/protocol/openid-connect/certs"
+
+#: The audience the shared authorization server binds tokens for this
+#: application.  One per application; every service in the family has its own.
+DEFAULT_IDENTITY_AUDIENCE = "contact"
+
+
+class IdentitySystem(StrEnum):
+    """The identity system a deployment selected for its whole lifetime.
+
+    ``local``
+        This service issues and checks its own opaque tokens (``cm_api_tokens``)
+        and owns its users.  Nothing outside the process is consulted, which is
+        what a single team running one instance wants.
+
+    ``agentplane``
+        A central OAuth 2.1 authorization server issues short-lived JWTs; every
+        service verifies them locally against its JWKS.  There is no local
+        account table on the request path — the row owner is the token's ``sub``.
+    """
+
+    LOCAL = "local"
+    AGENTPLANE = "agentplane"
+
+    @classmethod
+    def parse(cls, value: str) -> "IdentitySystem":
+        """Read the selector, refusing anything that is not a registered mode."""
+        selected = (value or "").strip().lower()
+        if not selected:
+            raise ConfigurationError(
+                "CONTACT_IDENTITY_SYSTEM must name one identity system; "
+                f"choose one of: {cls.allowed()}"
+            )
+        try:
+            return cls(selected)
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"CONTACT_IDENTITY_SYSTEM={value!r} is not a registered identity "
+                f"system; choose one of: {cls.allowed()}"
+            ) from exc
+
+    @classmethod
+    def allowed(cls) -> str:
+        return ", ".join(member.value for member in cls)
+
+
+@dataclass(frozen=True)
+class IdentityConfig:
+    """The selected identity system and only that system's coordinates.
+
+    Constructed through :meth:`from_environment` in a deployment, or directly
+    with explicit values (tests, an embedding process).  Validation lives here
+    rather than in the caller so a half-configured console deployment fails at
+    construction, which is the moment it is still cheap to fix.
+
+    ``resource`` is the RFC 8707 identifier of the MCP endpoint — the URL a
+    client dials, not the container's internal address.  ``agentplane`` requires
+    it (``CONTACT_IDENTITY_RESOURCE`` or ``<public url>/mcp``); ``local`` derives
+    it from ``CONTACT_PUBLIC_URL`` at assembly time, so ``None`` is the right
+    value there.
+
+    ``issuer`` is the authorization server for ``agentplane`` mode.  In
+    ``local`` mode there is none: this service minted the token itself, so
+    nothing is published to discover.
+    """
+
+    system: IdentitySystem = IdentitySystem.LOCAL
+    issuer: Optional[str] = None
+    audience: str = DEFAULT_IDENTITY_AUDIENCE
+    jwks_uri: Optional[str] = None
+    resource: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # Both URLs are published verbatim (the resource) or compared exactly
+        # (the issuer), so a trailing slash is normalised once here rather than
+        # at every use.  RFC 8414 §3.3 makes an issuer comparison exact, and
+        # ``https://…/realms/rhosocial/`` is a different string from the value
+        # the authorization server claims.
+        if self.issuer is not None:
+            object.__setattr__(self, "issuer", self.issuer.strip().rstrip("/"))
+        if self.resource is not None:
+            object.__setattr__(self, "resource", self.resource.strip().rstrip("/"))
+        if self.system is IdentitySystem.AGENTPLANE:
+            if not (self.issuer or "").strip():
+                raise ConfigurationError(
+                    "CONTACT_IDENTITY_OAUTH_ISSUER is required when "
+                    "CONTACT_IDENTITY_SYSTEM=agentplane"
+                )
+            if self.jwks_uri is not None and not self.jwks_uri.strip():
+                raise ConfigurationError(
+                    "CONTACT_IDENTITY_OAUTH_JWKS_URI must not be blank when set"
+                )
+            if not (self.audience or "").strip():
+                raise ConfigurationError(
+                    "CONTACT_IDENTITY_OAUTH_AUDIENCE must not be blank when set"
+                )
+            if not (self.resource or "").strip():
+                raise ConfigurationError(
+                    "CONTACT_IDENTITY_RESOURCE (or CONTACT_PUBLIC_URL) is required "
+                    "when CONTACT_IDENTITY_SYSTEM=agentplane"
+                )
+            return
+        if self.issuer is not None or self.jwks_uri is not None:
+            raise ConfigurationError(
+                "CONTACT_IDENTITY_OAUTH_* is only used by the agentplane identity "
+                "system; CONTACT_IDENTITY_SYSTEM=local checks its own token table "
+                "instead — one deployment selects exactly one identity system"
+            )
+        if self.resource is not None:
+            raise ConfigurationError(
+                "CONTACT_IDENTITY_RESOURCE is only used by the agentplane identity "
+                "system; a local deployment's resource is derived from "
+                "CONTACT_PUBLIC_URL"
+            )
+
+    @property
+    def is_console(self) -> bool:
+        """Whether this deployment is a console (``agentplane``) member."""
+        return self.system is IdentitySystem.AGENTPLANE
+
+    def issuer_url(self, public_url: str) -> str:
+        """The issuer slot handed to the SDK's ``AuthSettings``.
+
+        Only its scheme-and-host half is used by the SDK, to build the
+        ``resource_metadata`` URL in a 401 challenge.  ``local`` mode has no
+        authorization server, so the deployment's own URL stands in — it is a
+        real, reachable origin, which is what the challenge argument must be.
+        """
+        if self.issuer:
+            return self.issuer
+        return public_url.rstrip("/")
+
+    def resource_url(self, public_url: str) -> str:
+        """The RFC 8707 identifier of the MCP endpoint."""
+        if self.resource:
+            return self.resource.rstrip("/")
+        return f"{public_url.rstrip('/')}/mcp"
+
+    def jwks_endpoint(self) -> Optional[str]:
+        """Where the issuer publishes its keys, or ``None`` in ``local`` mode."""
+        if not self.is_console or not self.issuer:
+            return None
+        return self.jwks_uri or f"{self.issuer.rstrip('/')}{JWKS_PATH}"
+
+    @classmethod
+    def from_environment(cls) -> "IdentityConfig":
+        """Read the canonical identity block, honouring the selector."""
+        _ensure_env_loaded()
+        system = IdentitySystem.parse(
+            os.environ.get("CONTACT_IDENTITY_SYSTEM", IdentitySystem.LOCAL.value)
+        )
+        if system is IdentitySystem.LOCAL:
+            supplied = [name for name in OAUTH_ENV_VARS if (os.environ.get(name) or "").strip()]
+            if supplied:
+                raise ConfigurationError(
+                    f"CONTACT_IDENTITY_SYSTEM=local cannot be combined with "
+                    f"{', '.join(supplied)}; one deployment selects exactly one "
+                    f"identity system"
+                )
+            return cls(system=system, resource=None)
+
+        # Read the server block only for the mode that needs a resource URL: a
+        # standalone deployment's identity must not depend on bind settings.
+        server = get_server_config()
+        issuer = (os.environ.get("CONTACT_IDENTITY_OAUTH_ISSUER") or "").strip()
+        audience = (os.environ.get("CONTACT_IDENTITY_OAUTH_AUDIENCE") or "").strip()
+        jwks_uri = (os.environ.get("CONTACT_IDENTITY_OAUTH_JWKS_URI") or "").strip()
+        resource = (os.environ.get("CONTACT_IDENTITY_RESOURCE") or "").strip()
+        return cls(
+            system=system,
+            issuer=issuer,
+            audience=audience or DEFAULT_IDENTITY_AUDIENCE,
+            jwks_uri=jwks_uri or None,
+            resource=resource or cls.mcp_resource_for(server),
+        )
+
+    @classmethod
+    def mcp_resource_for(cls, server: ServerConfig) -> str:
+        """``<public url>/mcp``: the default resource identifier."""
+        return f"{server.public_url.rstrip('/')}/mcp"
+
+
+def get_identity_config() -> IdentityConfig:
+    """Read the identity block once per process."""
+    return IdentityConfig.from_environment()

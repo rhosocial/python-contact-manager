@@ -15,7 +15,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .config import configure_logging, get_db_config
+from .config import configure_logging, get_db_config, get_identity_config
 
 
 class SchemaDeploy:
@@ -63,7 +63,15 @@ def main() -> None:
     try:
         SchemaDeploy().run()
         print("Schema ensured.  See the CLI output above for the applied steps.")
-        print("Next: contact-manager user open --username <name>   (prints a token once)")
+        if get_identity_config().is_console:
+            # No local account to open: callers are subjects at the shared
+            # issuer, and this service keys their rows by that `sub`.
+            print(
+                "Next: users sign in at the shared issuer; this deployment keeps "
+                "no local account table on the request path."
+            )
+        else:
+            print("Next: contact-manager user open --username <name>   (prints a token once)")
     except subprocess.CalledProcessError as exc:
         print(
             f"contact-manager-setup-db failed: the backend CLI exited {exc.returncode}",

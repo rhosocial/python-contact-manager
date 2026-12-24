@@ -21,7 +21,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import __version__
-from .config import ServerConfig
+from .config import IdentityConfig, ServerConfig
 from .models import APP_ID, READ, SCOPES, WRITE
 
 #: ``app_id`` is the permission namespace prefix, so it may not contain the
@@ -249,8 +249,16 @@ class AgentAppManifest:
         },
     }
 
-    def __init__(self, server: ServerConfig) -> None:
+    def __init__(
+        self, server: ServerConfig, identity: IdentityConfig | None = None
+    ) -> None:
         self._server = server
+        # ``None`` means the standalone answer — this service checks its own
+        # tokens — so the document stays constructible from a ServerConfig
+        # alone (tests, tooling).  The server always passes the selected
+        # identity config, because a console deployment must not publish a
+        # binding its tokens do not have.
+        self._identity = identity or IdentityConfig()
 
     def base_url(self) -> str:
         return self._server.public_url.rstrip("/")
@@ -270,11 +278,19 @@ class AgentAppManifest:
     def identity(self) -> dict[str, Any]:
         """How a caller is bound to this application.
 
-        The standalone form has no external identity provider: a bearer token
-        is opaque and resolves against this service's own token table, so the
-        platform's ``token_claims`` binding does not describe it.  ``scopes``
-        is the vocabulary the tools are gated by.
+        ``token_claims`` is the console binding: the shared authorization
+        server signs a JWT, and ``audience`` plus ``scopes`` are what the
+        management plane needs to map a person onto this app's permissions.
+        ``opaque_token`` is the standalone binding: a bearer token is opaque and
+        resolves only against this service's own token table, so there is no
+        issuer or audience for the platform to describe.
         """
+        if self._identity.is_console:
+            return {
+                "binding": "token_claims",
+                "audience": self._identity.audience,
+                "scopes": list(SCOPES),
+            }
         return {"binding": "opaque_token", "scopes": list(SCOPES)}
 
     def permission_label(self, scope: str) -> dict[str, str]:

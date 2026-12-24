@@ -116,7 +116,10 @@ class ApiToken(DefaultTimestampMixin, AsyncActiveRecord):
     c: ClassVar[FieldProxy] = FieldProxy()
 
     id: Optional[int] = None
-    user_id: int
+    #: The owner, an opaque text key — a ``cm_users.id`` UUID in the standalone
+    #: mode this table exists for.  Never an integer, so the same ownership
+    #: predicate works if a deployment later keys rows by a token ``sub``.
+    user_id: str
     token_hash: str
     label: Optional[str] = None
     expires_at: Optional[datetime] = None

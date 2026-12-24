@@ -36,6 +36,10 @@ class UserScopedQuery(AsyncActiveQuery):
     while ``all()`` goes through ``self.to_sql()`` and ``fetch_all``.  Missing
     one of those patches raises nothing and silently returns another user's
     rows.
+
+    The compared value is whatever :func:`contact_manager.identity.current_user_id`
+    returns — an opaque text key in both identity modes — so the predicate is
+    one shape whether the deployment verifies its own tokens or a Keycloak JWT.
     """
 
     def __init__(self, model_class, *, user_scope: bool = True):
@@ -50,7 +54,11 @@ class UserOwnedMixin(IDataPreparationBehavior):
     The column default exists only so that ``Contact(name=...)`` constructs;
     it is overwritten here before the statement is built, so the placeholder
     never reaches the database.  Applying it on UPDATE as well as INSERT means
-    no code path can transfer a schedule to another user.
+    no code path can transfer a contact to another user.
+
+    The value written is :func:`contact_manager.identity.current_user_id`'s
+    text key, unchanged: the column is text in both identity modes, so this hook
+    has no mode branch in it either.
     """
 
     @classmethod

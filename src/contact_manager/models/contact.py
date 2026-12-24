@@ -134,7 +134,9 @@ class Contact(
     id: Optional[int] = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it on
     #: every write, so the value a caller supplies is never what gets stored.
-    user_id: int = 0
+    #: Text, because the row owner is an opaque key in both identity modes
+    #: (a local UUID in standalone, the token's ``sub`` in console).
+    user_id: str = ""
     name: str = ""
     #: Written by ``SearchableNameMixin.prepare_save_data`` on every write that
     #: carries a name.  Defaults only so the model constructs.

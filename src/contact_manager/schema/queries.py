@@ -20,6 +20,14 @@ service's tables disjoint from another service's in a shared database.
 Everything is ``IF NOT EXISTS``.  There is no migration path: the DDL is the
 schema, and a database carrying an older shape is not something this project
 upgrades in place.
+
+**The row owner is text, in one column type, in both identity modes**
+(``cm_contacts.user_id`` / ``cm_contact_points.user_id`` / ``cm_users.id`` /
+``cm_api_tokens.user_id``).  A deployment that changes identity mode does not
+change the schema, and the ownership predicate stays one shape.  This is a
+column-type change, not a data migration: an existing development database is
+rebuilt from ``drop_all`` + ``create_all`` (or ``CreateSchema.down`` then
+``up``), which is the only kind of schema change this project performs.
 """
 
 from __future__ import annotations
@@ -70,13 +78,21 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 
 def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
-    """``CREATE TABLE IF NOT EXISTS cm_users``."""
+    """``CREATE TABLE IF NOT EXISTS cm_users``.
+
+    The primary key is ``TEXT``, not a sequence: the row owner is an opaque
+    key in both identity modes, and the application generates it.  In ``local``
+    (standalone) mode that is a UUID minted by :class:`User`; an ``agentplane``
+    (console) deployment keys rows by the token's ``sub`` and never reads this
+    table at all.  One column type serves both, which is what keeps the
+    ownership predicate from acquiring a mode branch.
+    """
     return CreateTableStatement(
         dialect=dialect,
         table=ColumnClauses.table(USERS, dialect),
         columns=[
             ColumnClauses.definition(
-                dialect, "id", PostgresSerialType(dialect), primary_key=True
+                dialect, "id", TextType(dialect), primary_key=True
             ),
             ColumnClauses.definition(
                 dialect, "username", VarCharType(dialect, length=64),
@@ -99,9 +115,11 @@ def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
 def create_tokens_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     """``CREATE TABLE IF NOT EXISTS cm_api_tokens``.
 
-    ``ON DELETE`` follows the nature of the relationship, not a single rule:
-    ``api_tokens.user_id`` is ``RESTRICT`` — the token is a credential with its
-    own life; deleting a user must not silently destroy it.
+    ``user_id`` is ``TEXT`` — the same opaque key as ``cm_users.id`` — and
+    ``ON DELETE RESTRICT``, because the token is a credential with its own life
+    and deleting a user must not silently destroy it.  Like ``cm_users``, this
+    table only exists for standalone deployments; a console deployment never
+    reads it on a request path.
     """
     return CreateTableStatement(
         dialect=dialect,
@@ -111,7 +129,7 @@ def create_tokens_table(dialect: "SQLDialectBase") -> CreateTableStatement:
                 dialect, "id", PostgresSerialType(dialect), primary_key=True
             ),
             ColumnClauses.definition(
-                dialect, "user_id", IntegerType(dialect),
+                dialect, "user_id", TextType(dialect),
                 not_null=True,
                 references=(USERS, "id"),
                 on_delete=ReferentialAction.RESTRICT,
@@ -185,6 +203,13 @@ def create_contacts_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     constraint would put that data outside the database rather than resolve the
     ambiguity.  Near duplicates are reported instead — see
     ``Contact.find_same_name``.
+
+    ``user_id`` is ``TEXT`` and carries **no foreign key**.  It is the row owner,
+    an opaque key: the token's ``sub`` in console mode, a locally generated
+    UUID in standalone mode.  A foreign key to ``cm_users`` would force a
+    console deployment to keep a local account row for every Keycloak subject
+    just to satisfy the constraint — a projection table in disguise, and exactly
+    what the identity contract says not to build.
     """
     return CreateTableStatement(
         dialect=dialect,
@@ -194,10 +219,7 @@ def create_contacts_table(dialect: "SQLDialectBase") -> CreateTableStatement:
                 dialect, "id", PostgresSerialType(dialect), primary_key=True
             ),
             ColumnClauses.definition(
-                dialect, "user_id", IntegerType(dialect),
-                not_null=True,
-                references=(USERS, "id"),
-                on_delete=ReferentialAction.RESTRICT,
+                dialect, "user_id", TextType(dialect), not_null=True
             ),
             ColumnClauses.definition(
                 dialect, "name", VarCharType(dialect, length=100), not_null=True
@@ -254,8 +276,10 @@ def create_contact_points_table(dialect: "SQLDialectBase") -> CreateTableStateme
     ``user_id`` is carried in addition to ``contact_id`` so the table can be
     scoped on its own.  It is not redundant in the isolation sense: it is what
     lets ``ContactPoint`` be a ``UserScopedQuery`` model and therefore
-    independently protected by the same three enforcement points as every other
-    owned table.
+    independently protected by the same enforcement points as every other
+    owned table.  It is ``TEXT`` with no foreign key, for the same reason
+    ``cm_contacts.user_id`` is: the owner is the caller's opaque key, not a
+    local account row.
     """
     return CreateTableStatement(
         dialect=dialect,
@@ -265,10 +289,7 @@ def create_contact_points_table(dialect: "SQLDialectBase") -> CreateTableStateme
                 dialect, "id", PostgresSerialType(dialect), primary_key=True
             ),
             ColumnClauses.definition(
-                dialect, "user_id", IntegerType(dialect),
-                not_null=True,
-                references=(USERS, "id"),
-                on_delete=ReferentialAction.RESTRICT,
+                dialect, "user_id", TextType(dialect), not_null=True
             ),
             ColumnClauses.definition(
                 dialect, "contact_id", IntegerType(dialect),

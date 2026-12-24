@@ -95,27 +95,27 @@ def test_query_without_identity_raises(offline_backend):
 
 
 def test_query_with_identity_carries_the_filter(offline_backend, as_user):
-    with as_user(7):
+    with as_user("7"):
         sql, params = Contact.query().to_sql()
     assert '"user_id" = %s' in sql
-    assert 7 in params
+    assert "7" in params
 
 
 def test_both_owned_tables_are_scoped(offline_backend, as_user):
     """The point table is where a missed filter would be least obvious."""
-    with as_user(7):
+    with as_user("7"):
         assert '"user_id" = %s' in Contact.query().to_sql()[0]
         assert '"user_id" = %s' in ContactPoint.query().to_sql()[0]
 
 
 def test_unscoped_drops_the_filter(offline_backend, as_user):
-    with as_user(7):
+    with as_user("7"):
         assert '"user_id" = %s' not in Contact.unscoped().to_sql()[0]
         assert '"user_id" = %s' not in ContactPoint.unscoped().to_sql()[0]
 
 
 def test_soft_delete_filter_is_applied(offline_backend, as_user):
-    with as_user(7):
+    with as_user("7"):
         assert '"deleted_at" IS NULL' in Contact.query().to_sql()[0]
 
 
@@ -123,18 +123,19 @@ def test_soft_delete_filter_is_applied(offline_backend, as_user):
 
 
 def test_contacts_ddl(offline_backend):
-    sql, _ = dict(
-        (n, f(offline_backend.dialect).to_sql()[0]) for n, f in TABLE_EXPRESSIONS
-    )["cm_contacts"].__class__ and next(
+    sql = next(
         f(offline_backend.dialect).to_sql()[0]
         for n, f in TABLE_EXPRESSIONS
         if n == "cm_contacts"
-    ), None
+    )
     assert '"name_normalized" VARCHAR(100) NOT NULL' in sql
     assert '"name_pinyin" VARCHAR(200) NOT NULL' in sql
     assert '"birthday" DATE' in sql
-    assert "ON DELETE RESTRICT" in sql
     assert '"deleted_at"' in sql
+    # The row owner is text with no foreign key: identity is the caller's
+    # opaque key, and the local directory is a standalone-mode detail.
+    assert '"user_id" TEXT NOT NULL' in sql
+    assert "REFERENCES" not in sql
 
 
 def test_contacts_has_no_unique_constraint(offline_backend):
@@ -148,13 +149,16 @@ def test_contacts_has_no_unique_constraint(offline_backend):
 
 
 def test_contact_points_cascade_from_contacts(offline_backend):
+    """A point is a child of its contact and has no meaning without it.  Its
+    ``user_id`` carries **no** foreign key: the owner is the caller's opaque
+    key, and a console deployment has no local account row to point at."""
     sql = next(
         f(offline_backend.dialect).to_sql()[0]
         for n, f in TABLE_EXPRESSIONS
         if n == "cm_contact_points"
     )
     assert 'REFERENCES "cm_contacts"("id") ON DELETE CASCADE' in sql
-    assert 'REFERENCES "cm_users"("id") ON DELETE RESTRICT' in sql
+    assert '"cm_users"' not in sql
 
 
 def test_named_queries_resolve_by_their_dotted_name(offline_backend):
@@ -281,17 +285,17 @@ def test_tags_are_trimmed_and_compacted():
 
 
 def test_prepare_save_data_derives_the_search_columns(offline_backend, as_user):
-    with as_user(1):
+    with as_user("1"):
         c = Contact(name="张 三")
         data = c._prepare_save_data()
     assert data["name_normalized"] == "张三"
     assert data["name_pinyin"] == "zhangsan zs"
-    assert data["user_id"] == 1
+    assert data["user_id"] == "1"
 
 
 def test_rename_recomputes_both_derived_columns(offline_backend, as_user):
     """The whole reason the derivation is a save hook, not a validator."""
-    with as_user(1):
+    with as_user("1"):
         c = _persisted(Contact(name="张三"))
         c.name = "李四"
         data = c._prepare_save_data()
@@ -301,7 +305,7 @@ def test_rename_recomputes_both_derived_columns(offline_backend, as_user):
 
 def test_update_without_a_name_does_not_recompute(offline_backend, as_user):
     """An UPDATE payload holds only dirty fields, so this needs no is_new check."""
-    with as_user(1):
+    with as_user("1"):
         c = _persisted(Contact(name="张三", company="Acme"))
         c.company = "Other"
         data = c._prepare_save_data()
@@ -310,16 +314,16 @@ def test_update_without_a_name_does_not_recompute(offline_backend, as_user):
 
 
 def test_tags_are_serialised_to_json(offline_backend, as_user):
-    with as_user(1):
+    with as_user("1"):
         data = Contact(name="x", tags=["a", "b"])._prepare_save_data()
     assert data["tags"] == '["a", "b"]'
 
 
 def test_every_prepare_hook_runs(offline_backend, as_user):
     """Three mixins compose because the framework walks the whole MRO."""
-    with as_user(1):
+    with as_user("1"):
         data = Contact(name="张三", tags=["t"])._prepare_save_data()
-    assert data["user_id"] == 1                      # UserOwnedMixin
+    assert data["user_id"] == "1"                      # UserOwnedMixin
     assert data["name_pinyin"] == "zhangsan zs"      # SearchableNameMixin
     assert data["tags"] == '["t"]'                   # JsonbListMixin
 

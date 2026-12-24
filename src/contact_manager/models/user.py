@@ -11,10 +11,12 @@ tool.  See ``AGENTS.md``.
 
 from __future__ import annotations
 
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import AsyncIterator, ClassVar, Iterable, Optional, Sequence
 
+from pydantic import Field
 from rhosocial.activerecord.base.field_proxy import FieldProxy
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
 from rhosocial.activerecord.model import AsyncActiveRecord
@@ -127,10 +129,10 @@ class UserAccountMixin:
     async def close_account(self) -> None:
         """Deactivate the account and revoke every token it owns.
 
-        The ``users`` row is kept: ``schedules.user_id`` is ``ON DELETE
-        RESTRICT`` and historical attribution has to stay resolvable.  The
-        account's schedules are left untouched — they simply stop being
-        reachable, because a deactivated user cannot authenticate.
+        The ``users`` row is kept: it is the row owner's identity for every
+        contact that account ever wrote, and historical attribution has to stay
+        resolvable.  The account's contacts are left untouched — they simply
+        stop being reachable, because a deactivated user cannot authenticate.
         """
         async with transaction():
             await ApiToken.query().where(
@@ -241,7 +243,15 @@ class UserAccountMixin:
 
 
 class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
-    """Account holder.  Readable across users by design — see the module docstring."""
+    """Account holder.  Readable across users by design — see the module docstring.
+
+    **The primary key is text, and the application generates it.**  The same
+    column type holds the row owner in both identity modes: a locally generated
+    UUID in ``local`` (standalone) mode, and the Keycloak ``sub`` in
+    ``agentplane`` (console) mode.  This table is therefore only *used* by
+    standalone deployments; a console deployment never reads it on a request
+    path, and its rows are keyed by the token's ``sub`` instead.
+    """
 
     __primary_key__ = "id"
 
@@ -252,6 +262,9 @@ class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
-    id: Optional[int] = None
+    #: Generated here rather than by the database: the ORM needs the value it
+    #: just inserted, and ``RETURNING`` is only used when the caller supplied no
+    #: key.  A UUID keeps the text column collision-free without a sequence.
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()))
     username: str
     is_active: bool = True

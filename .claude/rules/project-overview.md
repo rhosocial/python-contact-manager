@@ -8,8 +8,8 @@ An address book that exposes its functionality through:
    `mcp` Python SDK, authenticated with a bearer token
 2. **CLI commands** — same token, presented with `--token` / `CONTACT_TOKEN`
 
-Both surfaces share one credential check (`User.resolve_token`) and one scoping
-mechanism (`UserScopedQuery`), so a token behaves identically on either.
+Both surfaces share one scoping mechanism (`UserScopedQuery`) and one credential
+source per identity mode, so a token behaves identically on either surface.
 
 ## Core Concepts
 
@@ -20,8 +20,10 @@ mechanism (`UserScopedQuery`), so a token behaves identically on either.
   `phone`, `fax`, `email`, `im`, `website`, `address`, `other`. Hard-deleted,
   because a point is a child collection with no independent meaning — the same
   argument that puts `api_token_scopes` on `ON DELETE CASCADE`.
-- **User** — account holder; `is_active` is its single "is it live" flag
-- **ApiToken** — one bearer credential, invalidated by `revoked_at`
+- **User** — account holder in a standalone deployment; `id` is a locally
+  generated UUID (text), and `is_active` is its single "is it live" flag
+- **ApiToken** — one bearer credential, invalidated by `revoked_at`; standalone
+  mode only
 - **ApiTokenScope** — one granted scope per row, composite primary key
 - PostgreSQL with JSONB for `tags`; `TIMESTAMPTZ` throughout; `ILIKE` for search
 - Scope vocabulary is closed: `contact.contacts:read`, `contact.contacts:write`.
@@ -33,18 +35,28 @@ mechanism (`UserScopedQuery`), so a token behaves identically on either.
 
 ## Identity
 
-Every operation resolves a token to exactly one user before touching data:
+Every operation resolves a token to exactly one row-owner key before touching
+data. The key is **text** in both deployment modes — the caller's opaque
+identity, never an integer and never a parameter:
+
+| Mode | Credential | Verifier | Row owner |
+|---|---|---|---|
+| `local` (standalone) | opaque token in `cm_api_tokens` | `ApiTokenCredentialSource` → `User.resolve_token` | the account's UUID |
+| `agentplane` (console) | Keycloak JWT | `AsyncJwksCache` + `JwtTokenVerifier` (asymmetric only, `aud` exact, no request-path round trip) | the token's `sub` |
 
 | Transport | Token arrives as |
 |---|---|
 | Streamable HTTP | `Authorization: Bearer <token>` header |
-| CLI | `--token`, `CONTACT_TOKEN`, or `CONTACT_TOKEN_FILE` |
+| CLI (standalone only) | `--token`, `CONTACT_TOKEN`, or `CONTACT_TOKEN_FILE` |
 
 The SDK's `AuthContextMiddleware` validates the header and publishes the result
 on a request-scoped ContextVar; the CLI binds the same value explicitly. Both
 are read by `identity.current_user_id()`, which is the only place identity is
-obtained. Tokens are opaque random strings stored as SHA-256 digests; they are
-revoked, never deleted.
+obtained and which returns `str` either way.
+
+The MCP HTTP surface is assembled by agentplane's `build_mcp_app`, so the PRM
+document, the per-tool 403 and the request-body cap are not this project's code.
+In `local` mode there is no authorization server, so PRM answers 404.
 
 ## Deployment Topology
 
@@ -65,5 +77,7 @@ disjoint. Consequences to keep in mind:
 
 - `rhosocial-activerecord` — ORM (ActiveRecord pattern, Python)
 - `rhosocial-activerecord-postgres` — PostgreSQL backend (psycopg3)
+- `rhosocial-agentplane[mcp]` — identity kernel (JWKS verifier) and MCP assembly
+  (`auth_settings` / `build_mcp_app` / `ScopeEnforcement` / PRM)
 - `mcp[cli]` — Official MCP Python SDK v2
 - `pypinyin` — pinyin transliteration, computed in Python and stored

@@ -1,3 +1,4 @@
+# src/contact_manager/identity.py
 """Single exit point for the current identity.
 
 Every read of "who is calling" goes through :func:`current_user_id`.  It
@@ -6,12 +7,19 @@ resolves, in order:
 1. ``_sdk_access_token()`` — the SDK's request-scoped ContextVar, populated by
    ``AuthContextMiddleware`` on every remote HTTP request after
    ``TokenVerifier.verify_token`` has already validated the bearer token.
-2. ``_cli_user`` — a ContextVar the CLI sets once in ``_init()``, because the
-   CLI has no HTTP request and therefore no SDK authentication layer.
+2. ``_cli_user`` — a ContextVar the CLI sets once in ``_authenticate()``,
+   because the CLI has no HTTP request and therefore no SDK authentication
+   layer.
 
 Both paths re-resolve on every operation; the ContextVar only carries the
-already-resolved integer for the duration of one call.  It is a per-invocation
+already-resolved id for the duration of one call.  It is a per-invocation
 hand-off, not session state.
+
+**The id is an opaque string in both identity modes**, which is what makes one
+column type serve both: ``agentplane`` (console) stores the token's ``sub``, a
+locally generated UUID identifies the row owner in ``local`` (standalone)
+mode.  It is never an integer, and it is never a parameter of a tool or a
+command — it only ever comes from a verified credential.
 
 This module deliberately imports no model, so that ``models`` may depend on it
 without creating a cycle.
@@ -21,11 +29,11 @@ from __future__ import annotations
 
 from contextvars import ContextVar, Token
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Callable
 
 from .errors import Unauthenticated
 
-_cli_user: ContextVar[int | None] = ContextVar("contact_cli_user", default=None)
+_cli_user: ContextVar[str | None] = ContextVar("contact_cli_user", default=None)
 _cli_token: ContextVar[str | None] = ContextVar("contact_cli_token", default=None)
 
 #: ``get_access_token`` is resolved on first use, not imported at module scope.
@@ -61,14 +69,15 @@ def _sdk_access_token() -> object:
     return _access_token_lookup()()
 
 
-def set_cli_user(user_id: int, token: str) -> Token:
+def set_cli_user(user_id: str, token: str) -> Token:
     """Bind ``user_id`` and the presented ``token`` for the CLI process.
 
     The token is kept so that ``whoami`` can report the scopes actually granted
-    to it, rather than the full vocabulary.
+    to it, rather than the full vocabulary.  ``user_id`` is coerced to text
+    here, so the ContextVar cannot carry an integer into a text column.
     """
     _cli_token.set(token)
-    return _cli_user.set(user_id)
+    return _cli_user.set(str(user_id))
 
 
 def reset_cli_user(token: Token) -> None:
@@ -81,11 +90,20 @@ def current_cli_token() -> str | None:
     return _cli_token.get()
 
 
-def current_user_id() -> int:
-    """Return the current user id, or raise :class:`Unauthenticated`."""
+def current_user_id() -> str:
+    """Return the current row-owner key, or raise :class:`Unauthenticated`.
+
+    ``str`` in both modes: the SDK publishes the verified ``sub`` (console) or
+    the local token's owner id (standalone), and neither is parsed back into an
+    integer.  A JSON number that happens to look like an id is still a string —
+    the ownership predicate compares text with text.
+    """
     token = _sdk_access_token()
     if token is not None:
-        return int(token.subject)
+        subject = getattr(token, "subject", None)
+        if subject:
+            return str(subject)
+        raise Unauthenticated("the verified credential carries no subject")
     user_id = _cli_user.get()
     if user_id is None:
         raise Unauthenticated(

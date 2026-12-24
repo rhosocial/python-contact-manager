@@ -1,21 +1,30 @@
-"""Per-tool scope enforcement, exercised over ASGI directly.
+"""The MCP HTTP surface: 401, per-tool 403, discovery, probes, body limit.
 
 No database and no HTTP server: the application object is driven with a
-synthetic scope, which is enough to see the status code and the challenge
-headers.  What matters here is the *response*, not the tool: an insufficient
-scope has to be an HTTP 403 with a ``WWW-Authenticate`` header, because that is
+synthetic ASGI scope, which is enough to see the status code and the challenge
+headers.  What matters here is the *response*, not the tool: an under-scoped
+call has to be an HTTP 403 with a ``WWW-Authenticate`` header, because that is
 the only thing a client can act on.  A tool that raised would produce a
 JSON-RPC error under a 200 and the client would report a protocol failure.
+
+The document and the gate come from agentplane's ``build_mcp_app`` — this
+service only adds its own anonymous endpoints (manifest, probes) around it.  So
+the assertions below are on the composed application, not on a local
+re-implementation: a test that passed against a private copy of the gate would
+say nothing about the assembly that actually runs.
 """
 
 from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 
 import pytest
+from rhosocial.agentplane.security import Principal
 
-from contact_manager.auth import TOOL_SCOPES
+from contact_manager.auth import MCP_TOOL_SCOPES, TOOL_SCOPES
+from contact_manager.config import IdentityConfig, IdentitySystem, ServerConfig
 from contact_manager.manifest import AgentAppManifest, AppManifest
 from contact_manager.mcp_server import (
     HEALTH_PATH,
@@ -24,6 +33,7 @@ from contact_manager.mcp_server import (
     MCP_PATH,
     PRM_PATH,
     READY_PATH,
+    _Assembly,
     build_asgi_app,
 )
 
@@ -31,6 +41,19 @@ READ = "contact.contacts:read"
 WRITE = "contact.contacts:write"
 
 TOOLS = sorted(set(TOOL_SCOPES) | {"whoami"})
+
+#: A console deployment this service could be given: shared issuer, own audience.
+CONSOLE = IdentityConfig(
+    system=IdentitySystem.AGENTPLANE,
+    issuer="https://id.example.com/realms/rhosocial",
+    audience="contact",
+    resource="https://contact.example.com/mcp",
+)
+CONSOLE_SERVER = ServerConfig(
+    public_url="https://contact.example.com",
+    allowed_hosts=("contact.example.com:*", "127.0.0.1:*", "localhost:*"),
+    allowed_origins=("https://contact.example.com",),
+)
 
 
 class _Capture:
@@ -65,9 +88,9 @@ def _scope(method: str, path: str, body: bytes = b"", token: str | None = None):
     }
 
 
-async def _post(payload: dict, token: str | None = None, app=None):
+async def _post(payload, token: str | None = None, app=None, scheme: str = "Bearer"):
     capture = _Capture()
-    raw = json.dumps(payload).encode()
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     sent = False
 
     async def receive():
@@ -77,7 +100,17 @@ async def _post(payload: dict, token: str | None = None, app=None):
             return {"type": "http.request", "body": raw, "more_body": False}
         return {"type": "http.disconnect"}
 
-    await (app or build_asgi_app())(_scope("POST", MCP_PATH, raw, token), receive, capture)
+    headers = [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")]
+    if token:
+        headers.append((b"authorization", f"{scheme} {token}".encode()))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": MCP_PATH,
+        "headers": headers,
+        "query_string": b"",
+    }
+    await (app or build_asgi_app())(scope, receive, capture)
     return capture
 
 
@@ -88,6 +121,36 @@ def _tools_call(name: str, arguments: dict | None = None) -> dict:
         "method": "tools/call",
         "params": {"name": name, "arguments": arguments or {}},
     }
+
+
+class _FixedSource:
+    """A credential source whose answers a test dictates.
+
+    Shaped like ``CredentialSource``: ``verify`` returns the principal for a
+    token it was given a principal for, and ``metadata`` is whatever the test
+    says.  Used to drive the assembly without a database and without real
+    signatures.
+    """
+
+    def __init__(self, principals: dict[str, Principal], metadata=None) -> None:
+        self._principals = principals
+        self._metadata = metadata
+        self.calls = 0
+
+    def metadata(self):
+        return self._metadata
+
+    async def verify(self, token: str) -> Principal | None:
+        self.calls += 1
+        return self._principals.get(token)
+
+
+def _assembly(
+    identity: IdentityConfig | None = None,
+    server: ServerConfig | None = None,
+    source: Any = None,
+):
+    return _Assembly(identity, server, source=source)
 
 
 # ── No credential ────────────────────────────────────────────────────────────
@@ -104,6 +167,24 @@ async def test_no_token_is_401_with_a_challenge():
 async def test_unknown_token_is_401():
     response = await _post(_tools_call("get_contact", {"contact_id": 1}), token="cm_nope")
     assert response.status == 401
+
+
+async def test_a_non_bearer_scheme_is_401_not_403():
+    """A scheme this transport does not speak is not a credential, so the SDK
+    owns the answer; the gate must not turn it into a scope refusal."""
+    app = _assembly(source=_FixedSource({})).app()
+    response = await _post(_tools_call("create_contact"), token="abc", app=app, scheme="Basic")
+    assert response.status == 401
+
+
+async def test_malformed_bodies_do_not_raise_inside_the_auth_path():
+    """The envelope is entirely caller-controlled, so nothing about its shape
+    can be assumed; a bad body has to reach the SDK for a clean answer instead
+    of raising inside the authentication path."""
+    app = _assembly(source=_FixedSource({})).app()
+    for payload in ([], "text", 42, None, {"method": "tools/call", "params": []}):
+        response = await _post(payload, token="cm_x", app=app)
+        assert response.status not in (500, 403), payload
 
 
 # ── Scope table ──────────────────────────────────────────────────────────────
@@ -136,113 +217,224 @@ def test_tool_to_scope_mapping(tool, expected):
     assert TOOL_SCOPES[tool] == expected
 
 
-# ── The gate itself ──────────────────────────────────────────────────────────
+def test_the_assembly_declares_every_tool_including_whoami():
+    """agentplane refuses a ``tools/call`` whose name is absent from the map, so
+    the one tool that needs no scope has to be declared as needing none."""
+    config = _assembly(CONSOLE, CONSOLE_SERVER).service_config()
+    assert set(config.policy.tools) == set(TOOLS)
+    assert config.policy.requires_scope("whoami") is False
+    assert config.policy.requires_scope("create_contact") is True
+    assert config.require_scope_for("get_contact") == READ
+    assert set(MCP_TOOL_SCOPES) == set(TOOLS)
 
 
-def test_required_scope_is_derived_from_the_envelope():
-    """The gate reads the tool name out of the request body, so a name that is
-    not in the table has to fall through to the SDK rather than raise."""
-    from contact_manager.mcp_server import _ScopeEnforcement
-
-    gate = _ScopeEnforcement.__new__(_ScopeEnforcement)
-    assert gate._required_scope(None) is None
-    assert gate._required_scope({}) is None
-    assert gate._required_scope({"method": "tools/list"}) is None
-    assert gate._required_scope({"method": "tools/call"}) is None
-    assert gate._required_scope({"method": "tools/call", "params": {}}) is None
-    assert gate._required_scope({"method": "tools/call", "params": {"name": 1}}) is None
-    assert gate._required_scope(_tools_call("create_contact")) == WRITE
-    assert gate._required_scope(_tools_call("whoami")) is None
-    assert gate._required_scope(_tools_call("no_such_tool")) is None
+# ── The gate comes from the assembly ─────────────────────────────────────────
 
 
-def test_malformed_bodies_do_not_raise_inside_the_auth_path():
-    """The envelope is entirely caller-controlled, so nothing about its shape can
-    be assumed; a bad body has to reach the SDK for a clean 400."""
-    from contact_manager.mcp_server import _ScopeEnforcement
+class _Recorder:
+    """An inner app that records being reached and answers 204."""
 
-    gate = _ScopeEnforcement.__new__(_ScopeEnforcement)
-    for payload in ([], "text", 42, None, {"method": "tools/call", "params": []}):
-        assert gate._required_scope(payload) is None
+    def __init__(self) -> None:
+        self.called = 0
+
+    async def __call__(self, scope, receive, send) -> None:
+        self.called += 1
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
 
 
-async def test_bearer_header_lookup_matches_bytes_keys():
-    """Regression: ASGI header names arrive as bytes.
+def _gate(assembly):
+    """The scope gate exactly as the assembly composes it, over a recorder.
 
-    Comparing against a plain ``str`` matches nothing, the token reads as absent,
-    and the scope check is then silently skipped — a read-only token gets a 200
-    from a write tool.  Nothing catches it in casual testing, because the
-    credential is presented by the caller.
+    The 403 path is answerable without dispatch, but the *allowed* path is not:
+    below the gate sits the SDK's session manager, which needs a running
+    lifespan.  Driving the gate over a recorder is what lets the positive case
+    be asserted — "delegated" is the observable, and it is the gate's job.
     """
-    from contact_manager.mcp_server import _header
+    from rhosocial.agentplane.shell.mcp.middleware import ScopeEnforcement
 
-    scope = {"headers": [(b"authorization", b"Bearer cm_x"), (b"host", b"h")]}
-    assert _header(scope, "authorization") == "Bearer cm_x"
-    assert _header(scope, "Host") == "h"
-    assert _header(scope, "missing") is None
-
-
-def test_parse_bearer():
-    from contact_manager.auth import parse_bearer
-
-    assert parse_bearer("Bearer abc") == "abc"
-    assert parse_bearer("bearer abc") == "abc"
-    assert parse_bearer("Bearer   abc  ") == "abc"
-    assert parse_bearer("Basic abc") is None
-    assert parse_bearer("Bearer") is None
-    assert parse_bearer("") is None
-    assert parse_bearer(None) is None
+    recorder = _Recorder()
+    return (
+        ScopeEnforcement(
+            recorder,
+            config=assembly.service_config(),
+            verifier=assembly.verifier,
+            mcp_path=MCP_PATH,
+        ),
+        recorder,
+    )
 
 
-def test_resolved_credential_is_handed_over_within_one_request():
-    """The scope gate resolves the token, then the SDK asks about the same one.
-    Without the hand-off that is two lookups per request; with it, one.
+async def test_an_under_scoped_tool_call_is_403_with_the_scope_challenge():
+    """A read-only credential may read and must be refused a write, with a 403
+    naming the scope — not an all-or-nothing refusal of every tool."""
+    source = _FixedSource(
+        {"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))}
+    )
+    app = _assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
+
+    refused = await _post(_tools_call("create_contact", {"name": "x"}), token="tok-read", app=app)
+    assert refused.status == 403
+    assert refused.json()["error"] == "insufficient_scope"
+    challenge = refused.headers.get("www-authenticate", "")
+    assert 'error="insufficient_scope"' in challenge
+    assert f'scope="{WRITE}"' in challenge
+    assert "resource_metadata=" in challenge
+
+
+async def test_the_same_read_only_credential_is_not_refused_a_read():
+    """The gate is per tool: a read-only token is what an agent normally holds,
+    so an all-or-nothing requirement would make every read unusable."""
+    assembly = _assembly(
+        CONSOLE,
+        CONSOLE_SERVER,
+        source=_FixedSource(
+            {"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))}
+        ),
+    )
+    gate, recorder = _gate(assembly)
+    response = await _post(
+        _tools_call("get_contact", {"contact_id": 1}), token="tok-read", app=gate
+    )
+    assert response.status != 403
+    assert recorder.called == 1
+
+
+async def test_whoami_needs_no_scope():
+    """A credential with no grants must still be able to find out who it is."""
+    assembly = _assembly(
+        CONSOLE, CONSOLE_SERVER, source=_FixedSource({"tok-none": Principal(subject="sub-a")})
+    )
+    gate, recorder = _gate(assembly)
+    response = await _post(_tools_call("whoami"), token="tok-none", app=gate)
+    assert response.status != 403
+    assert recorder.called == 1
+
+
+async def test_an_unknown_tool_name_is_403_not_deferred():
+    """An unlisted name means the client and the server disagree about what
+    exists; deferring would let the SDK dispatch a tool with no declared scope."""
+    source = _FixedSource({"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))})
+    app = _assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
+    response = await _post(_tools_call("no_such_tool"), token="tok-read", app=app)
+    assert response.status == 403
+
+
+# ── The credential hand-off ──────────────────────────────────────────────────
+
+
+async def test_the_sdk_verifier_consumes_the_gates_resolution():
+    """The gate resolves the token, then the SDK asks about the same one.
+    Without the hand-off that is two self-checks per request; with it, one.
 
     Keyed on the exact credential, so a request presenting a different token
     can never pick up someone else's resolution.
     """
-    from contact_manager.auth import clear_resolved, publish_resolved, take_resolved
+    from mcp.server.auth.provider import AccessToken
+    from rhosocial.agentplane.security.verifier import (
+        clear_verified,
+        publish_verified,
+        take_verified,
+    )
 
-    assert take_resolved("cm_a") is None
-    reset = publish_resolved("cm_a", {"user_id": 1})
+    import contact_manager.credentials as credentials
+
+    source = _FixedSource({})
+    verifier = credentials.CredentialSources.sdk_verifier(source)
+
+    assert take_verified("cm_a") is None
+    record = AccessToken(
+        token="cm_a", client_id="contact-manager", scopes=[READ], subject="sub-a"
+    )
+    reset = publish_verified("cm_a", record)
     try:
-        assert take_resolved("cm_b") is None, "a different token must not match"
-        assert take_resolved("cm_a") == {"user_id": 1}
+        token = await verifier.verify_token("cm_a")
+        assert token is record
+        assert source.calls == 0, "a published resolution must not be re-resolved"
         # Consumed: a second take falls through to a real lookup rather than
         # handing out a stale resolution.
-        assert take_resolved("cm_a") is None
+        assert await verifier.verify_token("cm_a") is None
+        assert source.calls == 1
     finally:
-        clear_resolved(reset)
+        clear_verified(reset)
 
 
 # ── Unauthenticated endpoints ────────────────────────────────────────────────
 
 
-async def test_protected_resource_metadata_lists_the_full_vocabulary():
-    """The SDK derives ``scopes_supported`` from ``required_scopes``, which is
-    empty here, so the document is built locally rather than advertising
-    nothing."""
-    capture = _Capture()
-
-    async def receive():  # pragma: no cover - never called
-        return {"type": "http.disconnect"}
-
-    await build_asgi_app()(_scope("GET", PRM_PATH), receive, capture)
-    assert capture.status == 200
-    body = capture.json()
-    assert sorted(body["scopes_supported"]) == sorted([READ, WRITE])
-    assert body["bearer_methods_supported"] == ["header"]
-
-
-async def _get(path: str):
+async def _get(path: str, app=None):
     """Drive one unauthenticated GET through the ASGI app."""
     capture = _Capture()
 
     async def receive():  # pragma: no cover - never called
         return {"type": "http.disconnect"}
 
-    await build_asgi_app()(_scope("GET", path), receive, capture)
+    await (app or build_asgi_app())(_scope("GET", path), receive, capture)
     return capture
+
+
+async def test_local_mode_publishes_no_protected_resource_metadata():
+    """A standalone deployment issues its own tokens, so there is no
+    authorization server to advertise.  A 404 is the honest answer: a document
+    naming one would send a client to a host that cannot issue for it."""
+    capture = await _get(PRM_PATH)
+    assert capture.status == 404
+
+
+async def test_console_mode_promises_the_shared_issuer_and_full_vocabulary():
+    """PRM answering in console mode: the issuer a client must authenticate at,
+    the key location, and the vocabulary the gate enforces."""
+    from rhosocial.agentplane.security import AsyncJwksCache
+
+    from contact_manager.credentials import CredentialSources
+
+    async def _unreachable(_uri: str):
+        raise AssertionError("discovery must not fetch the JWKS")
+
+    endpoint = CONSOLE.jwks_endpoint()
+    cache = AsyncJwksCache(endpoint, fetch=_unreachable)
+    source = CredentialSources.from_identity(CONSOLE, jwks=cache)
+    capture = await _get(PRM_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER, source=source).app())
+
+    assert capture.status == 200
+    document = capture.json()
+    assert document["resource"] == CONSOLE.resource
+    assert document["authorization_servers"] == [CONSOLE.issuer]
+    assert document["jwks_uri"] == endpoint
+    assert document["bearer_methods_supported"] == ["header"]
+    assert sorted(document["scopes_supported"]) == sorted([READ, WRITE])
+
+
+async def test_manifest_needs_no_token_and_matches_the_contract():
+    """The management plane holds no user credential, so this GET is anonymous;
+    the document it reads has to validate against the platform contract."""
+    capture = await _get(MANIFEST_PATH)
+    assert capture.status == 200
+    document = AppManifest.model_validate(capture.json())
+    assert document.app_id == "contact"
+    assert document.default_language in document.languages
+    assert {permission.name for permission in document.permissions} == {READ, WRITE}
+    assert all(
+        permission.name.startswith("contact.") for permission in document.permissions
+    )
+    assert document.entry_points["mcp"].endswith("/mcp")
+    assert set(document.health) == {"live", "ready"}
+    assert document.identity["binding"] == "opaque_token"
+
+
+async def test_the_manifest_reports_the_console_binding():
+    """A console deployment's tokens are JWTs; publishing ``opaque_token`` would
+    tell the management plane to look for a token table this app does not use."""
+    capture = await _get(MANIFEST_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER).app())
+    assert capture.status == 200
+    document = AppManifest.model_validate(capture.json())
+    assert document.identity["binding"] == "token_claims"
+    assert document.identity["audience"] == CONSOLE.audience
+
+
+def test_manifest_path_is_served_by_the_app():
+    assert MANIFEST_PATH == AgentAppManifest.PATH
+    assert MANIFEST_PATH == "/.well-known/agent-app.json"
 
 
 class _PingBackend:
@@ -288,27 +480,6 @@ def _pool(value):
         mcp_server.STATE.pool = saved
 
 
-async def test_manifest_needs_no_token_and_matches_the_contract():
-    """The management plane holds no user credential, so this GET is anonymous;
-    the document it reads has to validate against the platform contract."""
-    capture = await _get(MANIFEST_PATH)
-    assert capture.status == 200
-    document = AppManifest.model_validate(capture.json())
-    assert document.app_id == "contact"
-    assert document.default_language in document.languages
-    assert {permission.name for permission in document.permissions} == {READ, WRITE}
-    assert all(
-        permission.name.startswith("contact.") for permission in document.permissions
-    )
-    assert document.entry_points["mcp"].endswith("/mcp")
-    assert set(document.health) == {"live", "ready"}
-
-
-def test_manifest_path_is_served_by_the_gate():
-    assert MANIFEST_PATH == AgentAppManifest.PATH
-    assert MANIFEST_PATH == "/.well-known/agent-app.json"
-
-
 async def test_livez_never_touches_the_database():
     """A liveness failure means "restart me", so it must not depend on anything
     a restart cannot fix -- a pool that raised on use is the proof."""
@@ -344,44 +515,31 @@ async def test_healthz_stays_an_alias_of_readyz():
 
 
 async def test_oversized_body_is_refused_with_413():
-    """The limit, checked where it is implemented.
+    """The cap is re-imposed above the SDK's own 4 MiB limit, so an
+    unauthenticated caller cannot make the process buffer an arbitrary amount.
+    It is checked at the app level, before any credential or pool is consulted."""
+    from rhosocial.agentplane.shell.mcp.middleware import MAX_BODY_BYTES
 
-    At the app level this path is only reachable once a pool exists — the gate
-    passes the request straight through while ``_POOL`` is ``None`` — so the
-    behaviour is asserted on ``_drain`` itself rather than through a full
-    request that would need a live pool to get there.
-    """
-    from contact_manager.mcp_server import MAX_BODY_BYTES, _BodyTooLarge, _drain
-
-    async def receive():
-        return {"type": "http.request", "body": b"x" * 1024, "more_body": True}
-
-    with pytest.raises(_BodyTooLarge):
-        await _drain(receive, MAX_BODY_BYTES)
-
-
-async def test_drain_keeps_the_messages_for_replay():
-    """The body is consumed here and handed back downstream, so it has to be
-    buffered as well as measured."""
-    from contact_manager.mcp_server import _drain
-
-    chunks = [
-        {"type": "http.request", "body": b"ab", "more_body": True},
-        {"type": "http.request", "body": b"cd", "more_body": False},
+    raw = b'{"jsonrpc": "2.0", "method": "tools/call"}' + b" " * (MAX_BODY_BYTES + 1)
+    capture = _Capture()
+    queue = [
+        {"type": "http.request", "body": raw, "more_body": True},
+        {"type": "http.request", "body": b"", "more_body": False},
     ]
-    queue = list(chunks)
 
     async def receive():
-        return queue.pop(0)
+        if queue:
+            return queue.pop(0)
+        return {"type": "http.disconnect"}
 
-    body, messages = await _drain(receive, 1024)
-    assert body == b"abcd"
-    assert len(messages) == 2
+    await build_asgi_app()(_scope("POST", MCP_PATH, raw), receive, capture)
+    assert capture.status == 413
+    assert capture.json() == {"error": "payload_too_large"}
 
 
-async def test_without_a_pool_the_gate_defers_entirely():
-    """Documented pass-through: the lifespan has not run, so the gate has no
-    pool to resolve the token against and must not answer on its own."""
+async def test_without_a_pool_the_assembly_defers_entirely():
+    """Documented pass-through: the lifespan has not run, so a database-backed
+    credential cannot be resolved here and the SDK must answer."""
     from contact_manager import mcp_server
 
     capture = _Capture()

@@ -71,7 +71,9 @@ class ContactPoint(
 
     id: Optional[int] = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it.
-    user_id: int = 0
+    #: Text for the same reason as ``Contact.user_id``: the row owner is one
+    #: opaque key whichever identity system the deployment selected.
+    user_id: str = ""
     #: Supplied by the caller but only ever assigned from a resolved
     #: ``Contact.id`` — see rule 9 in ``AGENTS.md``.  ``UserOwnedMixin`` forces
     #: ``user_id`` and says nothing about this column, so a caller value written

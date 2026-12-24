@@ -1,36 +1,45 @@
 # src/contact_manager/credentials.py
-"""This service's credential source: a bearer token from ``cm_api_tokens``.
+"""Where this service's credentials come from, one object per identity system.
 
-The only thing that decides who is calling.  It exists so the service can use
-``rhosocial.agentplane``'s identity, ownership and isolation without adopting
-its OAuth machinery, and so the one credential check in this codebase has a
-single implementation -- ``User.resolve_token`` -- that the CLI, the HTTP path
-and this all go through.
+Two sources, and the deployment selects exactly one:
+
+* :class:`ApiTokenCredentialSource` — ``local`` mode.  A bearer token is opaque
+  and resolves only if its SHA-256 digest is a row in ``cm_api_tokens``.
+* ``rhosocial.agentplane.security.JwtTokenVerifier`` — ``agentplane`` mode.  The
+  shared authorization server signs a short-lived JWT; the signature, issuer,
+  audience and expiry are checked locally against a cached JWKS, with no round
+  trip to the issuer on the request path.
+
+Both satisfy ``rhosocial.agentplane.security.CredentialSource`` structurally,
+so everything above this module — the scope gate, the SDK's ``token_verifier``,
+the CLI — is written once and never asks which mode it is in.
+
+**The local source keeps its two failure shapes apart on purpose.**  An
+unrecognised token returns ``None``; a recognised one that is revoked, expired,
+or belongs to a deactivated user raises.  A transport turns the first into a
+plain 401 and the second into a log line naming the cause, which is the
+difference between "this client has a stale token" and "an administrator
+disabled an account".  Collapsing them would make a deliberate revocation look
+like a typo.
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 from mcp.server.auth.provider import AccessToken
 from rhosocial.agentplane.security import SELF_ISSUED, Principal
+from rhosocial.agentplane.security.credentials import CredentialSource
+from rhosocial.agentplane.security.verifier import resolve_for_sdk
 
+from contact_manager.config import IdentityConfig
 from contact_manager.errors import ContactManagerError, Unauthenticated
 from contact_manager.models.token import ApiToken, hash_token
 from contact_manager.models.user import User
 
-__all__ = ["ApiTokenCredentialSource", "SdkTokenVerifier"]
-
-log = logging.getLogger(__name__)
-
-
-@asynccontextmanager
-async def _null_scope():
-    """Stand-in when no pool was injected: verification cannot reach a database."""
-    yield None
+__all__ = ["ApiTokenCredentialSource", "CredentialSources", "SdkTokenVerifier"]
 
 
 class ApiTokenCredentialSource:
@@ -41,12 +50,10 @@ class ApiTokenCredentialSource:
     a service that checked its own tokens must not have to learn anything about
     the MCP library's internals to plug in.
 
-    **The two failure shapes are kept apart on purpose.**  An unrecognised token
-    returns ``None``; a recognised one that is revoked, expired, or belongs to a
-    deactivated user raises.  A transport turns the first into a plain 401 and
-    the second into a log line naming the cause, which is the difference between
-    "this client has a stale token" and "an administrator disabled an account".
-    Collapsing them would make a deliberate revocation look like a typo.
+    The single credential check is :meth:`User.resolve_token`; this class adapts
+    its record, it does not reimplement it.  A second implementation would be
+    the copy that eventually forgets to check ``revoked_at``, which is a full
+    authentication bypass rather than a bug someone would notice.
     """
 
     __slots__ = ()
@@ -67,6 +74,8 @@ class ApiTokenCredentialSource:
         except ContactManagerError:
             return None
         return Principal(
+            # The row owner is an opaque string in both modes: a token table id
+            # in this one, a Keycloak ``sub`` in the other.  Never an integer.
             central_user_id=str(record.user_id),
             # Not an OAuth client: there is no client, only a caller who was
             # issued a token.  `SELF_ISSUED` says that honestly; an empty string
@@ -96,16 +105,26 @@ class ApiTokenCredentialSource:
 
 
 class SdkTokenVerifier:
-    """Presents an :class:`ApiTokenCredentialSource` to the MCP SDK.
+    """Presents a database-backed credential source to the SDK.
 
     The SDK's ``token_verifier`` slot is typed to a class that returns its own
     ``AccessToken``.  This adapts rather than reimplements: the credential check
     stays in :meth:`ApiTokenCredentialSource.verify`, so the CLI, the HTTP path
-    and the ownership layer all go through one implementation.  A second one
-    would be the copy that eventually forgets to check ``revoked_at``, which is
-    a full authentication bypass rather than a bug someone would notice.
+    and the ownership layer all go through one implementation.
 
-    Not a subclass: the SDK's base class is an ABC whose only method is
+    It is also a ``CredentialSource`` of its own, because the scope gate above
+    the SDK resolves the token *before* dispatch and the SDK resolves it again
+    immediately after.  Both calls land in :meth:`verify`, which is where a pool
+    is turned into the connection scope a model query needs; and
+    :meth:`verify_token` goes through agentplane's request-scope memo, so the
+    second caller is answered from the first one's work.
+
+    No mode branching anywhere: the source is injected and nothing here knows
+    which identity system produced it.  A source that already speaks the SDK's
+    dialect (agentplane's ``JwtTokenVerifier``) is used directly instead — see
+    :meth:`CredentialSources.sdk_verifier`.
+
+    Not a subclass of the SDK's base class: it is an ABC whose only method is
     ``verify_token``, and inheriting it would add nothing the protocol does not.
     """
 
@@ -113,7 +132,7 @@ class SdkTokenVerifier:
 
     def __init__(
         self,
-        source: ApiTokenCredentialSource | None = None,
+        source: CredentialSource | None = None,
         *,
         pool: Callable[[], Any] | None = None,
         connection: Callable[[Any], Any] | None = None,
@@ -122,62 +141,105 @@ class SdkTokenVerifier:
         # Injected rather than imported, because importing ``mcp_server`` from
         # here would be a cycle: it imports this module to build its verifier.
         self._pool = pool or (lambda: None)
-        self._connection = connection or (lambda _pool: _null_scope())
+        self._connection = connection or _NullScope.open
 
-    async def verify_token(self, token: str) -> Any:
+    @property
+    def source(self) -> CredentialSource:
+        """The credential source this adapter presents to the SDK."""
+        return self._source
+
+    def metadata(self) -> dict[str, Any] | None:
+        """Whatever the source has to advertise; ``None`` for a local table."""
+        return self._source.metadata()
+
+    async def verify(self, token: str) -> Principal | None:
+        """Resolve through the source, inside a connection scope when needed.
+
+        A model query without a pool has no backend to use, and the SDK verifies
+        from its own authentication layer, which runs *outside* the request
+        middleware.  Opening a scope costs nothing when the caller already holds
+        one: ``pool.connection()`` is reentrant and reuses the open context.
+
+        With no pool the resolution is still attempted: a caller that never
+        wired one (a test, or a server whose lifespan has not run) gets whatever
+        the source says, which is a real answer in the first case and ``None``
+        in the second.  Declining up front would make the two indistinguishable.
+        """
+        pool = self._pool()
+        if pool is None:
+            return await self._source.verify(token)
+        async with self._connection(pool):
+            return await self._source.verify(token)
+
+    async def verify_token(self, token: str) -> AccessToken | None:
         """``None`` for "not a credential", which is what the SDK's 401 needs.
 
-        An exception here would become an unhandled 500 on every request, and the
-        caller could not tell an outage from a bad token.  The cause is logged;
-        the client gets a well-formed answer either way.
+        An exception escaping here would become an unhandled 500 on every
+        request, and the caller could not tell an outage from a bad token.
+        ``resolve_for_sdk`` logs the cause and returns ``None``; the client gets
+        a well-formed answer either way.
         """
-        from contact_manager.auth import take_resolved
+        return await resolve_for_sdk(self, token)
 
-        # `_ScopeEnforcement` publishes the `ApiToken` *record*; the SDK wants an
-        # `AccessToken`.  Converting it here is what keeps the gate's lookup and
-        # the SDK's from becoming two queries for one credential -- and returning
-        # the record unchanged is worse than either, because it is the wrong type
-        # and answers 401 with nothing in the log to explain it.
-        memo = take_resolved(token)
-        if memo is not None:
-            if isinstance(memo, AccessToken):
-                return memo
-            return AccessToken(
-                token=token,
-                client_id=SELF_ISSUED,
-                scopes=sorted(memo.scope_list or ()),
-                expires_at=(
-                    int(memo.expires_at.timestamp()) if memo.expires_at else None
-                ),
-                subject=str(memo.user_id),
-            )
 
-        # The SDK verifies from its own authentication layer, which runs
-        # *outside* the request middleware, so there is no connection scope here
-        # yet and a model query without one has no backend to use.  Opening one
-        # costs nothing when the caller already holds it: ``pool.connection()``
-        # is reentrant and reuses the open context.
-        # With no pool there is no scope to open, but the resolution is still
-        # attempted: a caller that never wired one (a test, or a server whose
-        # lifespan has not run) gets whatever the model layer says, which is a
-        # real answer in the first case and ``None`` in the second.  Declining
-        # up front would make the two indistinguishable.
-        pool = self._pool()
-        try:
-            if pool is None:
-                principal = await self._source.verify(token)
-            else:
-                async with self._connection(pool):
-                    principal = await self._source.verify(token)
-        except Exception as exc:  # noqa: BLE001 - see docstring
-            log.info("rejecting bearer token: %s", exc)
-            return None
-        if principal is None:
-            return None
-        return AccessToken(
-            token=token,
-            client_id=principal.client_id,
-            scopes=sorted(principal.scopes),
-            expires_at=principal.expires_at,
-            subject=principal.central_user_id,
+class _NullScope:
+    """The default scope opener: there is no pool, so there is nothing to open."""
+
+    @staticmethod
+    @asynccontextmanager
+    async def open(pool: Any = None):
+        """Yield ``None``; a real source never needs it without a pool."""
+        yield None
+
+
+class CredentialSources:
+    """How the deployment's one credential source is built and handed over.
+
+    Two questions, kept together because the answer to the second must be an
+    object the first produced — two JWKS caches for one set of keys would mean
+    two fetch schedules and a rotation that reaches only one of them.
+    """
+
+    @staticmethod
+    def from_identity(identity: IdentityConfig, *, jwks: Any | None = None) -> CredentialSource:
+        """The credential source the selected identity system names.
+
+        ``jwks`` injects a key cache (a test's fake fetch); ``None`` builds the
+        real ``AsyncJwksCache`` over the issuer's endpoint.  The imports live in
+        the agentplane branch so a local deployment does not pay for PyJWT and
+        the JWKS machinery on every process start.
+        """
+        if not identity.is_console:
+            return ApiTokenCredentialSource()
+        from rhosocial.agentplane.security import AsyncJwksCache, JwtTokenVerifier
+
+        endpoint = identity.jwks_endpoint()
+        if endpoint is None:  # pragma: no cover - IdentityConfig guarantees one
+            raise ValueError("an agentplane identity needs a JWKS endpoint")
+        cache = jwks if jwks is not None else AsyncJwksCache(endpoint)
+        return JwtTokenVerifier(
+            cache,
+            issuer=str(identity.issuer),
+            resource=str(identity.resource),
+            # The shared authorization server binds tokens to one audience per
+            # application, not to the endpoint URL, so `aud` is checked exactly.
+            audience=[identity.audience],
         )
+
+    @staticmethod
+    def sdk_verifier(
+        source: Any,
+        *,
+        pool: Callable[[], Any] | None = None,
+        connection: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        """The SDK's ``token_verifier`` for whichever source is configured.
+
+        A source that already speaks the SDK's dialect is returned unchanged:
+        agentplane's ``JwtTokenVerifier`` returns ``AccessToken`` itself and
+        needs no database, so wrapping it would add a layer and lose the claims
+        it projects.  Only a source that needs the pool adapter is wrapped.
+        """
+        if hasattr(source, "verify_token"):
+            return source
+        return SdkTokenVerifier(source, pool=pool, connection=connection)

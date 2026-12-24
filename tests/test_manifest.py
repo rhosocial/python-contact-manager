@@ -42,6 +42,15 @@ def test_manifest_has_no_card_without_a_web_end():
     assert manifest.feeds == ()
 
 
+def test_manifest_binds_the_standalone_credentials():
+    """A standalone deployment checks its own opaque tokens, so there is no
+    issuer or audience for the management plane to map."""
+    manifest = _manifest()
+    assert manifest.identity["binding"] == "opaque_token"
+    assert manifest.identity["scopes"] == list(SCOPES)
+    assert "audience" not in manifest.identity
+
+
 def test_manifest_rejects_a_permission_outside_its_app_id():
     with pytest.raises(ValidationError):
         AppManifest(

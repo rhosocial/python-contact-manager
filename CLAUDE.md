@@ -2,7 +2,9 @@
 
 Address book management exposing MCP tools and CLI commands for LLM tool calling.
 Multi-user: every request carries a bearer token, and every read is scoped to the
-user that token resolves to.
+user that token resolves to.  One codebase serves two identity modes — the
+application's own tokens (*standalone*) or a shared OAuth 2.1 issuer (*console*)
+— and the row owner is the same opaque text key either way.
 
 ## Tech Stack
 
@@ -10,6 +12,8 @@ user that token resolves to.
 - `rhosocial-activerecord` ORM (ActiveRecord pattern)
 - `rhosocial-activerecord-postgres` (PostgreSQL backend via psycopg3)
 - `mcp[cli]` v2 (MCPServer) — Streamable HTTP transport
+- `rhosocial-agentplane[mcp]` — identity kernel (JWKS verifier) and MCP assembly
+  (`auth_settings` / `build_mcp_app` / `ScopeEnforcement` / PRM)
 - `pypinyin` — pinyin transliteration, computed in Python and stored (no Postgres
   extension, so search stays a plain ILIKE)
 
@@ -17,16 +21,17 @@ user that token resolves to.
 
 ```
 src/contact_manager/
-├── config.py       # DB + server + token configuration (env vars, .env fallback)
+├── config.py       # DB + server + identity configuration (env vars, .env fallback)
 ├── tables.py       # every table and index name, the `cm_` prefix lives here
 ├── db.py           # shared backend wiring — see the note below
-├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken
-├── identity.py     # current_user_id(): the only place identity is read
-├── auth.py         # SDK TokenVerifier, a thin adapter over User.resolve_token
+├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken / ConfigurationError
+├── identity.py     # current_user_id(): the only place identity is read (a text key)
+├── credentials.py  # the one credential source: cm_api_tokens (local) or JWKS (agentplane)
+├── auth.py         # which scope each tool needs (MCP_TOOL_SCOPES)
 ├── models/         # ActiveRecord models
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
-│   ├── user.py     # User + UserAccountMixin
-│   ├── token.py    # ApiToken + ApiTokenScope
+│   ├── user.py     # User + UserAccountMixin (standalone mode's directory)
+│   ├── token.py    # ApiToken + ApiTokenScope (standalone mode's credentials)
 │   ├── contact.py  # Contact
 │   └── contact_point.py  # ContactPoint
 ├── schema/         # PostgreSQL DDL as named queries (IF NOT EXISTS; no migrations)
@@ -35,9 +40,35 @@ src/contact_manager/
 │   ├── migrations.py # CreateSchema: applies them in order
 │   └── __init__.py # ordering metadata + programmatic apply for tests
 ├── vcard/          # RFC 6350 import/export: text codec, property/card, mapper, service
-├── mcp_server.py   # Streamable HTTP MCP server
-├── cli.py          # CLI entry point
+├── manifest.py     # AppManifest published at /.well-known/agent-app.json
+├── mcp_server.py   # Streamable HTTP MCP server (agentplane assembly + tools)
+├── cli.py          # CLI entry point (standalone mode only)
 └── setup_db.py     # schema bootstrap
+```
+
+## Identity modes
+
+One deployment selects exactly one system with `CONTACT_IDENTITY_SYSTEM`; the
+rest of that block is only read by the mode that uses it.  Supplying the other
+mode's coordinates is a startup error, never something to ignore.
+
+| | `local` (standalone) | `agentplane` (console) |
+|---|---|---|
+| Credential | opaque token in `cm_api_tokens` | Keycloak JWT, verified locally |
+| Verifier | `ApiTokenCredentialSource` | `AsyncJwksCache` + `JwtTokenVerifier` |
+| Row owner (`user_id`) | locally generated UUID | the token's `sub` |
+| Local `cm_users` / `cm_api_tokens` on the request path | required | **not used** |
+| CLI (`contact-manager`, `user`, `token`) | available | refused (no local account row) |
+
+Canonical environment names (prefix changes between applications, nothing else):
+
+```
+CONTACT_IDENTITY_SYSTEM=local|agentplane
+CONTACT_IDENTITY_OAUTH_ISSUER=…                      # agentplane, required
+CONTACT_IDENTITY_OAUTH_AUDIENCE=contact              # default: contact
+CONTACT_IDENTITY_OAUTH_JWKS_URI=…                    # default: issuer + /protocol/openid-connect/certs
+CONTACT_IDENTITY_RESOURCE=https://host/mcp           # default: CONTACT_PUBLIC_URL + /mcp
+CONTACT_PUBLIC_URL=https://host
 ```
 
 ## Hard rules
@@ -47,7 +78,9 @@ cross-user data leak.
 
 1. **Identity is never a tool or command argument.** No `user_id` parameter
    anywhere. It comes from the bearer token, resolved at the start of each
-   operation.
+   operation, and it is the **same opaque text key in both identity modes**
+   (a local UUID in standalone, the token's `sub` in console). There is **no
+   projection table** mapping a `sub` onto a local row.
 
 2. **No MCP tool may enumerate across users.** `User` and `ApiToken` are
    deliberately *not* user-scoped models, because management commands need
@@ -61,25 +94,30 @@ cross-user data leak.
    all — the schema is assembled in `schema/` — so this rule has nothing to route
    around.
 
-4. **Scopes are enforced per tool, not globally.** `AuthSettings.required_scopes`
-   is deliberately empty — the SDK's requirement is all-or-nothing, which would
-   lock a read-only token out of reads too. The check lives in
-   `_ScopeEnforcement` at the ASGI layer, because only there can a 403 be
-   produced; a `ServerMiddleware` would surface as a JSON-RPC error under a 200.
-   A token that cannot be resolved is passed through untouched so the SDK owns
-   every 401. The scope vocabulary is defined **once**, in `models/user.py`.
+4. **The MCP assembly is agentplane's `build_mcp_app`, and scopes are enforced
+   per tool.** `MCPServer(auth=auth_settings(issuer, resource),
+   token_verifier=<the one source>)` plus `build_mcp_app(server,
+   config=ServiceConfig(...), verifier=<the same source>, resolve_projection=False,
+   transport_security=...)`. The RFC 9728 document, the per-tool 403 with its
+   `scope=` challenge and the request-body cap all come from that assembly — do
+   not hand-write a second gate, and do not set `AuthSettings.required_scopes`
+   (the SDK's requirement is all-or-nothing, which would lock a read-only token
+   out of reads too). The tool map is `auth.MCP_TOOL_SCOPES`; `whoami` is
+   declared as needing `NO_SCOPE` because an unlisted name is refused.
+
+   A credential that does not resolve is passed through untouched so the SDK owns
+   every 401. The scope vocabulary is defined **once**, in `models/user.py`, and
+   every scope is namespaced `<app_id>.<resource>:<action>` where `APP_ID` is
+   the stable identity the manifest publishes.
 
    "Cannot be resolved" has to mean *any* failure to resolve, not just the
-   domain errors. Both places that look a token up — the scope gate and
-   `TokenTableVerifier` — catch broadly, because neither can express the
-   difference between "this credential is bad" and "the lookup did not complete".
-   A `DatabaseError` escaping either one turns an outage into an unhandled 500
-   on every request, and the caller cannot tell it from a credential problem.
-   Both log the real cause and then fail closed.
+   domain errors, and whatever resolves it (the local table or the JWKS
+   verifier) fails closed with the cause logged.
 
 5. **`cm_api_tokens` stores only a SHA-256 digest.** There is no plaintext column
    and none may be added. Tokens are 256-bit random secrets, so a slow password
-   hash buys nothing; if a token is ever given a low entropy, revisit that.
+   hash buys nothing; if a token is ever given a low entropy, revisit that. The
+   table exists for standalone mode only.
 
 6. **Use `db.create_pool()` and `db.connection()`, not `Model.configure()`.**
    `Model.configure()` is per-class and opens a separate connection for each
@@ -93,11 +131,16 @@ cross-user data leak.
 7. **Management commands need no token.** `user open` provisions the first
    token, so requiring one would be circular. `user` and `token` are authorised
    by local access — whoever can run the process already holds the database
-   credentials in its environment. They must never be exposed over the network.
+   credentials in its environment. They must never be exposed over the network,
+   and they belong to standalone mode: in console mode the CLI refuses to run
+   rather than read a directory the deployment does not keep.
 
-8. **Tokens are opaque, not JWT.** They are bound to this service by
-   construction, so there is no `aud` confusion to guard against, and revocation
-   is immediate. There is no client-supplied identity assertion to validate.
+8. **Tokens are opaque only in standalone mode.** A locally issued token is
+   bound to this service by construction, so there is no `aud` confusion and
+   revocation is immediate. Console mode replaces it with a short-lived JWT
+   verified against the issuer's JWKS (asymmetric algorithms only, no `HS*`),
+   with `aud` compared exactly to `CONTACT_IDENTITY_OAUTH_AUDIENCE` and no
+   request-path round trip to the issuer.
 
 9. **Resolve the `Contact` before writing a `ContactPoint`.** `UserOwnedMixin`
    forces `user_id` on every write but says nothing about `contact_id`. Writing
@@ -117,9 +160,10 @@ cross-user data leak.
 
 11. **Stay inside the `cm_` namespace.** contact-manager and schedule-manager
     may share one database and one schema. They are separate services with
-    separate accounts: a contact-manager token cannot authenticate against
-    schedule-manager, because `User.resolve_token` only ever reads
-    `cm_api_tokens`. That isolation is a property of the *table names*, so a
+    separate accounts: in standalone mode a contact-manager token cannot
+    authenticate against schedule-manager, because `User.resolve_token` only
+    ever reads `cm_api_tokens`; in console mode the two are separated by the
+    token's `aud`. That isolation is a property of the *table names*, so a
     single JOIN or subquery reaching into another service's tables would void it
     — `UserScopedQuery` knows how to filter `user_id` and has no idea another
     service owns the rows on the other end. Every name comes from `tables.py`;
@@ -132,6 +176,13 @@ cross-user data leak.
     first and returns `possible_duplicates` for the caller to act on — not a
     constraint. The lookup runs *after* the insert and excludes the row it just
     wrote, so a new contact is never reported as a duplicate of itself.
+
+13. **`user_id` carries no foreign key.** `cm_contacts.user_id` and
+   `cm_contact_points.user_id` are `TEXT` with no `REFERENCES cm_users(id)`.
+    A foreign key would force a console deployment to keep a local account row
+    for every Keycloak subject just to satisfy the constraint — a projection
+    table in disguise. The owned tables are scoped by `UserScopedQuery` and
+    written by `UserOwnedMixin`; those two are the only seams.
 
 ## Domain decisions
 
@@ -174,14 +225,12 @@ re-litigated by accident.
   to work — see `.claude/rules/database-conventions.md`.
 - **Same-name detection is a hint, not a constraint.** See rule 12. It excludes
   the contact just created, because the lookup happens after the insert.
-- **`AuthSettings.validate_token_resource` is set to `False` deliberately.** This
-  service has no external identity provider: a bearer token is opaque and
-  resolves only if its SHA-256 digest is a row in `cm_api_tokens`, so
-  `User.resolve_token` *is* the whole check and there is no separate audience
-  for the SDK to compare against. That is also why a token minted by another
-  service sharing this database cannot work here — it is not in this table. The
-  SDK otherwise warns on every construction and will default this to `True` in
-  3.0.
+- **`AuthSettings.validate_token_resource` is `False` because `auth_settings` says
+  so.** agentplane's helper sets it deliberately: its verifier already checked
+  `aud` exactly (agentplane mode) or there is no audience at all (local mode),
+  and the SDK's hierarchical comparison would only widen what has already been
+  narrowed. `required_scopes` is also left empty there — the SDK's requirement is
+  all-or-nothing — and the per-tool check lives in `ScopeEnforcement`.
 
 ## Rules
 

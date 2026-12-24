@@ -1,10 +1,23 @@
 """MCP server exposing address book tools over Streamable HTTP.
 
-Identity arrives as a bearer token in the ``Authorization`` header.  The SDK's
-``AuthContextMiddleware`` verifies it before any tool runs and publishes the
-result on a request-scoped ContextVar, so tools never see a token and never
-take an identity argument — ``Contact``'s query class reads the verified
-subject through :func:`contact_manager.identity.current_user_id`.
+Identity arrives as a bearer token in the ``Authorization`` header.  Two
+identity systems are possible, selected by the deployment and never by a
+request:
+
+* ``agentplane`` (console) — agentplane's security kernel verifies a Keycloak
+  JWT locally against a cached JWKS; the row owner is the token's ``sub``.
+* ``local`` (standalone) — the token is opaque and resolves against
+  ``cm_api_tokens``; the row owner is that account's UUID.
+
+Either way the SDK publishes the verified subject on a request-scoped ContextVar
+before any tool runs, so tools never see a token and never take an identity
+argument — ``Contact``'s query class reads the verified subject through
+:func:`contact_manager.identity.current_user_id`.
+
+The HTTP surface is assembled by agentplane's ``build_mcp_app``: the RFC 9728
+protected-resource document, the per-tool 403 with its ``scope=`` challenge,
+and the request-body cap all come from that one assembly, so this service
+cannot drift from the rest of the family on any of them.
 
 No MCP tool may enumerate across users.  ``User`` and ``ApiToken`` are not
 user-scoped models (management code needs cross-user reads), so exposing them
@@ -17,52 +30,48 @@ import json
 import logging
 import os
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from datetime import date
 from typing import Any, AsyncIterator, Optional
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import ServerMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-
-from .auth import (
-    TOOL_SCOPES,
-    clear_resolved,
-    parse_bearer,
-    publish_resolved,
+from rhosocial.agentplane.security.config import (
+    HEALTH_PATH,
+    MCP_PATH,
+    ServiceConfig,
 )
-from .config import ServerConfig, configure_logging, get_server_config
-from .credentials import SdkTokenVerifier
+from rhosocial.agentplane.security.config import PRM_PATH as PRM_PATH
+from rhosocial.agentplane.shell.mcp import auth_settings, build_mcp_app
+
+from .auth import MCP_TOOL_SCOPES
+from .config import (
+    IdentityConfig,
+    ServerConfig,
+    configure_logging,
+    get_identity_config,
+    get_server_config,
+)
+from .credentials import CredentialSources
 from .db import close_pool, connection, create_pool
-from .errors import ContactManagerError
 from .identity import current_user_id
 from .manifest import AgentAppManifest
 from .models import SCOPES, Contact, ContactPoint, User
 from .vcard import VCardError, VCardService
 
-MCP_PATH = "/mcp"
-PRM_PATH = "/.well-known/oauth-protected-resource"
 MANIFEST_PATH = AgentAppManifest.PATH
 LIVE_PATH = "/livez"
 READY_PATH = "/readyz"
-#: Kept as an alias of :data:`READY_PATH`: existing deployments and clients
-#: already probe it, and it asks the same question (can this instance serve?).
-HEALTH_PATH = "/healthz"
-
-#: JSON-RPC call bodies are a few hundred bytes.  The SDK caps the request body
-#: at 4 MiB, but this middleware drains it *before* that middleware runs, so the
-#: cap has to be re-imposed here or an unauthenticated caller can make the
-#: process buffer an arbitrary amount.
-MAX_BODY_BYTES = 64 * 1024
-
-#: How much of an already-refused body is read before the connection is dropped
-#: regardless.  Matches the SDK's own 4 MiB cap, so a client that is within the
-#: limit the SDK would have accepted always fits here.
-DRAIN_CEILING_BYTES = 4 * 1024 * 1024
+#: ``HEALTH_PATH`` comes from the agentplane assembly rather than being copied
+#: here: it is the path the framework answers, and a second literal would be a
+#: second thing to keep in step.  This service treats it as an alias of
+#: :data:`READY_PATH` — existing deployments and clients already probe it, and
+#: it asks the same question (can this instance serve?).
 
 log = logging.getLogger(__name__)
+
 
 class _ProcessState:
     """Holds the process's connection pool, set by the lifespan.
@@ -75,8 +84,8 @@ class _ProcessState:
     explicit at every read.
 
     The alternative -- reading the pool off the ``MCPServer`` -- does not work
-    either, because the wrapper is built by ``build_asgi_app`` and the server by
-    ``build_server``, and neither holds a reference to the other.
+    either, because the wrapper is built by ``_Assembly.app`` and the server by
+    ``_Assembly.__init__``, and neither holds a reference to the other.
     """
 
     __slots__ = ("pool",)
@@ -113,241 +122,65 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
         await close_pool(STATE.pool)
 
 
-class _ScopeEnforcement:
-    """Per-tool scope enforcement, producing an HTTP 403 before dispatch.
+class _ServiceEndpoints:
+    """The unauthenticated GETs this service answers itself.
 
-    The SDK's ``RequireAuthMiddleware`` demands *every* scope in
-    ``AuthSettings.required_scopes``, which makes scopes all-or-nothing: a
-    read-only token would be refused even from ``list_contacts``.  So the global
-    requirement is left empty and the check is done per operation here, which is
-    also what the spec asks for — the challenge then names the scope actually
-    missing.
+    Everything else — the RFC 9728 protected-resource document, the per-tool
+    403 and the request-body cap — is served by the agentplane assembly built
+    in :meth:`_Assembly.app`, so there is exactly one implementation of each
+    and it is the one the rest of the family runs.
 
-    This wraps the app at the ASGI level because an HTTP status is only available
-    there; a ``ServerMiddleware`` would raise inside dispatch and the client
-    would see a JSON-RPC error under a 200.  The trade-off is that it runs
-    outside the SDK's own middleware, so a request with a forged ``Host`` is
-    answered with 403/401 rather than 421.  Nothing is disclosed that the caller
-    did not already hold — they presented the token themselves.
+    What is left here is the part that is specific to this application:
 
-    A token that does not resolve is passed through untouched, leaving the 401 to
-    the SDK so the two paths cannot drift.
+    * the ``AppManifest`` the management plane reads
+      (``/.well-known/agent-app.json``);
+    * ``/livez`` — zero I/O, because a liveness failure means "restart me" and
+      must not be caused by something a restart cannot fix;
+    * ``/readyz`` — one database round trip, because a process that is running
+      but cannot answer a single tool call must be taken out of rotation;
+    * ``/healthz`` — an alias of ``/readyz``: existing deployments and clients
+      already probe it, and it asks the same question.
 
-    The same wrapper answers the unauthenticated GETs that have to exist
-    outside the SDK's own paths: the OAuth protected-resource metadata
-    (:data:`PRM_PATH`), the application manifest (:data:`MANIFEST_PATH`) and
-    the health probes (:data:`LIVE_PATH`, :data:`READY_PATH`,
-    :data:`HEALTH_PATH`).
+    It sits outside the assembly so these answers cannot be acquired by a
+    request the assembly would have refused: the probes carry no credential,
+    and the manifest names permissions, never a token.
     """
 
-    def __init__(self, app, server: ServerConfig) -> None:
-        self.app = app
-        self.server = server
-        self.resource_url = server.public_url.rstrip("/")
+    __slots__ = ("_app", "_server", "_manifest", "_health_paths")
+
+    def __init__(
+        self, app: Any, server: ServerConfig, identity: IdentityConfig
+    ) -> None:
+        self._app = app
+        self._server = server
         # Built once: the document changes only when the process's settings do.
-        self.manifest = AgentAppManifest(server).build()
+        self._manifest = AgentAppManifest(server, identity).build()
+        self._health_paths = (READY_PATH, HEALTH_PATH)
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
+        if scope.get("type") != "http" or scope.get("method") != "GET":
+            await self._app(scope, receive, send)
             return
 
         path = scope.get("path", "")
-        if scope.get("method") == "GET":
-            if path.startswith(PRM_PATH):
-                await self._send_prm(send)
-                return
-            if path == MANIFEST_PATH:
-                await self._send_manifest(send)
-                return
-            if path == LIVE_PATH:
-                await self._send_liveness(send)
-                return
-            if path in (READY_PATH, HEALTH_PATH):
-                await self._send_readiness(STATE.pool, send)
-                return
-
-        # The pool is created in the lifespan, which runs after this wrapper is
-        # built, so it is read per request rather than captured.
-        pool = STATE.pool
-        if scope.get("method") != "POST" or path != MCP_PATH or pool is None:
-            await self.app(scope, receive, send)
+        if path == MANIFEST_PATH:
+            await self._send_json(send, 200, self._manifest.document())
             return
-
-        try:
-            body, messages = await _drain(receive, MAX_BODY_BYTES)
-        except _BodyTooLarge as too_large:
-            await self._drain_refusal(receive, too_large)
-            await self._send_too_large(send)
+        if path == LIVE_PATH:
+            # Deliberately zero I/O: no pool, no database, no clock.
+            await self._send_json(send, 200, {"status": "ok"})
             return
-        try:
-            payload = json.loads(body) if body else None
-        except ValueError:
-            payload = None
-
-        reset = None
-        # The connection is held across the downstream call, not just across the
-        # lookup below.  ``pool.connection()`` reuses an already-open context, so
-        # _PooledConnectionMiddleware (which every request needs anyway) picks this
-        # one up instead of borrowing a second.  That second borrow was costing a
-        # full ``SELECT 1`` liveness probe — a whole extra round trip on a
-        # remote database — for a connection the request was going to take anyway.
-        async with AsyncExitStack() as stack:
-            if required := self._required_scope(payload):
-                header = _header(scope, "authorization")
-                token = parse_bearer(header)
-                if not token:
-                    # No credential at all: let the SDK answer 401.
-                    await self.app(scope, _replay(messages, receive), send)
-                    return
-
-                await stack.enter_async_context(connection(pool))
-                record = None
-                try:
-                    record = await User.resolve_token(token)
-                    # ARRAY_AGG over zero rows is NULL, not an empty list.
-                    granted = tuple(record.scope_list or ())
-                except ContactManagerError:
-                    # Present but unusable — unknown, revoked, expired, or the
-                    # account is closed.  Delegating keeps every invalid-credential
-                    # response in the SDK's hands; answering 403 here would both
-                    # misreport the cause and bypass its 401 challenge.
-                    record = None
-                except Exception as exc:  # noqa: BLE001
-                    # The lookup could not be completed at all — no backend
-                    # configured, the database is unreachable, the pool is
-                    # exhausted.  Letting that escape turns every request into a
-                    # 500 escaping this wrapper, which is not an answer this
-                    # layer is allowed to give: the documented outcomes here are
-                    # 401, 403, 413 and pass-through.
-                    #
-                    # The gate's only job is to *stop* a request it can prove is
-                    # under-scoped.  Failing to resolve proves nothing, so it
-                    # defers, and the SDK performs its own lookup and produces
-                    # the real diagnosis.  That also keeps a database outage
-                    # from being reported as an authentication problem.
-                    log.warning("scope check could not resolve the token: %s", exc)
-                    record = None
-
-                if record is not None:
-                    if required not in granted:
-                        await self._send_scope_error(send, required)
-                        return
-
-                    # The SDK is about to ask the verifier about this same token.
-                    # Hand over what we just resolved so it does not look it up
-                    # again.  Only successes are published: a failure must still
-                    # be answered by the SDK, and the memo must never outlive this
-                    # request.
-                    reset = publish_resolved(token, record)
-
-            try:
-                await self.app(scope, _replay(messages, receive), send)
-            finally:
-                if reset is not None:
-                    clear_resolved(reset)
-
-    async def _drain_refusal(self, receive, too_large: "_BodyTooLarge") -> None:
-        """Read out a body that was refused for being too large.
-
-        Skipped entirely when the body had already arrived in full: there is
-        nothing left to read, and asking anyway would block on a message the
-        client has no reason to send.
-        """
-        if not too_large.more:
+        if path in self._health_paths:
+            await self._send_readiness(send)
             return
-        try:
-            await _discard(receive, DRAIN_CEILING_BYTES)
-        except Exception as exc:
-            # The peer went away mid-upload.  Answering is then pointless but
-            # harmless, and letting it escape would turn a refused request into a
-            # 500 that says nothing about why.
-            log.debug("client disconnected while discarding an oversized body: %s", exc)
+        await self._app(scope, receive, send)
 
-    @staticmethod
-    def _required_scope(payload) -> Optional[str]:
-        """Which scope this call needs, or ``None`` to defer to the SDK.
+    async def _send_readiness(self, send) -> None:
+        """Report whether this process can actually serve.
 
-        The whole envelope is caller-controlled, so nothing here is trusted to
-        have the expected shape: a malformed body has to fall through to the SDK
-        for a clean 400 rather than raising inside the authentication path.
-        """
-        if not isinstance(payload, dict) or payload.get("method") != "tools/call":
-            return None
-        params = payload.get("params")
-        if not isinstance(params, dict):
-            return None
-        name = params.get("name")
-        if not isinstance(name, str):
-            return None
-        return TOOL_SCOPES.get(name)
-
-    async def _send_prm(self, send) -> None:
-        """Serve RFC 9728 metadata with the full scope list.
-
-        The SDK derives ``scopes_supported`` from ``required_scopes``, which is
-        empty here, so the document is built locally instead of advertising
-        nothing.
-        """
-        await _send_json(
-            send,
-            200,
-            {
-                "resource": self.resource_url,
-                "authorization_servers": [self.resource_url],
-                "scopes_supported": list(SCOPES),
-                "bearer_methods_supported": ["header"],
-            },
-        )
-
-    async def _send_too_large(self, send) -> None:
-        await _send_json(send, 413, {"error": "payload_too_large"})
-
-    async def _send_scope_error(self, send, required: str) -> None:
-        challenge = ", ".join(
-            [
-                'error="insufficient_scope"',
-                f'error_description="Required scope: {required}"',
-                f'scope="{required}"',
-                f'resource_metadata="{self.resource_url}{PRM_PATH}"',
-            ]
-        )
-        await _send_json(
-            send,
-            403,
-            {
-                "error": "insufficient_scope",
-                "error_description": f"Required scope: {required}",
-            },
-            extra_headers=[(b"www-authenticate", f"Bearer {challenge}".encode())],
-        )
-
-    async def _send_manifest(self, send) -> None:
-        """Serve the application manifest the management plane reads.
-
-        Unauthenticated by design: it names the app and its permissions, never
-        a credential.  The document was validated when it was built, so a
-        malformed one cannot reach here.
-        """
-        await _send_json(send, 200, self.manifest.document())
-
-    async def _send_liveness(self, send) -> None:
-        """Answer ``/livez``: the process is up and its event loop responds.
-
-        Deliberately zero I/O -- no pool, no database, no clock.  A liveness
-        failure means "restart me", so it must not be caused by a dependency
-        that a restart cannot fix.
-        """
-        await _send_json(send, 200, {"status": "ok"})
-
-    async def _send_readiness(self, pool, send) -> None:
-        """Report whether this process can actually serve (``/readyz``).
-
-        ``pool is None`` means the lifespan has not run, which is the normal
-        answer while the process is still starting.  Once there is a pool, the
-        database is probed with ``ping`` (``SELECT 1``): a readiness check that
-        never touches the database reports a container that is running but
-        unable to answer a single tool call.
+        ``STATE.pool is None`` means the lifespan has not run, which is the
+        normal answer while the process is still starting.  Once there is a
+        pool, the database is probed with ``ping`` (``SELECT 1``).
 
         The probe borrows from the same pool the tool calls use, so a saturated
         pool delays it — there is no reserved spare connection, because an idle
@@ -356,134 +189,41 @@ class _ScopeEnforcement:
         uvicorn rather than the 503 a load balancer needs to see.
         """
         healthy = False
+        pool = STATE.pool
         if pool is not None:
             try:
                 async with connection(pool) as backend:
                     healthy = bool(await backend.ping())
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
                 log.warning("readiness check failed: %s", exc)
-        await _send_json(
-            send, 200 if healthy else 503, {"status": "ok" if healthy else "unavailable"}
+        await self._send_json(
+            send,
+            200 if healthy else 503,
+            {"status": "ok" if healthy else "unavailable"},
         )
 
+    @staticmethod
+    async def _send_json(send, status: int, payload: dict) -> None:
+        """Emit one complete JSON response.
 
-async def _send_json(
-    send, status: int, payload: dict, extra_headers: Optional[list] = None
-) -> None:
-    """Emit one complete JSON response.
-
-    These four answers are produced here rather than by the SDK because they
-    have to happen before dispatch: a status code is only available at the ASGI
-    layer, and the SDK's own error paths would answer 200 with a JSON-RPC error
-    body, which is not what a health check or a challenge consumer reads.
-    """
-    raw = json.dumps(payload).encode()
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(raw)).encode()),
-                *(extra_headers or ()),
-            ],
-        }
-    )
-    await send({"type": "http.response.body", "body": raw})
-
-
-class _BodyTooLarge(Exception):
-    """Raised when the request body exceeds :data:`MAX_BODY_BYTES`.
-
-    ``more`` records whether the body was still incomplete when the limit was
-    passed.  It is the difference between "there is more to read" and "the whole
-    body has already arrived", and asking for a message that will never come
-    blocks until the client gives up.
-    """
-
-    def __init__(self, more: bool) -> None:
-        super().__init__("request body too large")
-        self.more = more
-
-
-async def _drain(receive, limit: int) -> tuple[bytes, list]:
-    """Read the whole request body, keeping the messages for replay.
-
-    Aborts as soon as the limit is passed rather than after buffering
-    everything, so the memory is bounded no matter what the caller sends.
-    """
-    body = b""
-    messages = []
-    more = True
-    while more:
-        message = await receive()
-        messages.append(message)
-        body += message.get("body", b"")
-        more = bool(message.get("more_body", False))
-        if len(body) > limit:
-            raise _BodyTooLarge(more)
-    return body, messages
-
-
-async def _discard(receive, ceiling: int) -> bool:
-    """Read and throw away the rest of a request body that was already refused.
-
-    Returns ``True`` when the body was read to its end, ``False`` when it passed
-    ``ceiling`` and the connection is being dropped mid-upload.
-
-    Reading it is not politeness, it is what makes the 413 arrive at all.  A
-    server that answers while the peer is still uploading has to close the
-    connection, and closing a socket that still holds unread bytes in its receive
-    buffer is an RST, not a FIN — the client keeps the status line it had already
-    parsed and loses the body, surfacing as ``IncompleteRead`` under any client
-    that sent ``Connection: close``.  With a keep-alive connection it happens to
-    work, which is why this survives casual testing.
-
-    Nothing is accumulated: each chunk is counted and dropped, so the ceiling
-    bounds the work rather than the memory.
-    """
-    read = 0
-    more = True
-    while more:
-        message = await receive()
-        read += len(message.get("body", b""))
-        more = message.get("more_body", False)
-        if read > ceiling:
-            return False
-    return True
-
-
-def _replay(messages: list, receive):
-    """Hand the buffered body back, then defer to the original ``receive``.
-
-    Delegating matters: once the body is consumed the downstream app keeps
-    calling ``receive()`` to watch for a disconnect.  Synthesising
-    ``http.disconnect`` at that point makes the server tear the request down
-    mid-response.
-    """
-    queue = list(messages)
-
-    async def replay():
-        if queue:
-            return queue.pop(0)
-        return await receive()
-
-    return replay
-
-
-def _header(scope: dict, name: str) -> Optional[str]:
-    """Read a request header.
-
-    ASGI header names arrive as bytes, so the lookup key is encoded before the
-    comparison; passing the plain name here used to silently match nothing, which
-    read as "no token" and therefore as "no scope check".
-    """
-    wanted = name.lower().encode()
-    for key, value in scope.get("headers", ()):
-        if key.lower() == wanted:
-            return value.decode("latin-1")
-    return None
-
+        These answers are produced here rather than by the SDK because they
+        have to happen outside dispatch: a status code is only available at the
+        ASGI layer, and the SDK's own error paths would answer 200 with a
+        JSON-RPC error body, which is not what a health check or the management
+        plane reads.
+        """
+        raw = json.dumps(payload).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(raw)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": raw})
 
 class _PooledConnectionMiddleware(ServerMiddleware):
     """Gives every inbound request its own pooled connection.
@@ -501,54 +241,125 @@ class _PooledConnectionMiddleware(ServerMiddleware):
             return await call_next(ctx)
 
 
+class _Assembly:
+    """Everything the process builds once, for the identity mode it selected.
 
-def build_server() -> MCPServer:
-    """Construct the server with authentication wired in."""
-    server_config = get_server_config()
-    return MCPServer(
-        "contact-manager",
-        instructions=(
-            "Address book, scoped to the authenticated user. A contact has one "
-            "identity (name, company, title, birthday, note, tags) and any number "
-            "of contact points -- phone numbers, emails, instant messaging ids, "
-            "postal addresses -- each with its own kind. "
-            "Use get_contact_card to read a person whole; use list_contacts and "
-            "search_contacts to find them; add_contact_point and friends to edit "
-            "how they can be reached. Search matches names, pinyin, company, note "
-            "and contact point values. "
-            "Every tool sees only the caller's own contacts; call whoami to see "
-            "who you are acting for."
-        ),
-        lifespan=lifespan,
-        middleware=[_PooledConnectionMiddleware()],
-        token_verifier=SdkTokenVerifier(
+    One object rather than four module-level names, because these pieces have to
+    agree with each other and there must be exactly one of each: two credential
+    sources would mean two JWKS fetch schedules for one set of keys, and a server
+    built with a different verifier than the scope gate would verify the same
+    token twice.
+
+    Nothing here touches the network or the database: the JWKS cache fetches on
+    the first request that needs a key, and the pool is created by the lifespan.
+    """
+
+    __slots__ = ("identity", "server_config", "resource", "source", "verifier", "server")
+
+    def __init__(
+        self,
+        identity: IdentityConfig | None = None,
+        server_config: ServerConfig | None = None,
+        *,
+        source: Any = None,
+    ) -> None:
+        self.identity = identity or get_identity_config()
+        self.server_config = server_config or get_server_config()
+        #: RFC 8707 identifier of the MCP endpoint: what a client dials and what
+        #: the authorization server binds the token's ``aud`` to.
+        self.resource = self.identity.resource_url(self.server_config.public_url)
+        self.source = source or CredentialSources.from_identity(self.identity)
+        self.verifier = CredentialSources.sdk_verifier(
+            self.source,
             # The SDK verifies from its own authentication layer, outside the
-            # request middleware, so the verifier needs the pool and a way into
-            # a connection scope.  Injected rather than imported: this module
-            # imports `credentials`, so importing back would be a cycle.
+            # request middleware, so a database-backed source needs the pool and
+            # a way into a connection scope.  Injected rather than imported:
+            # this module imports `credentials`, so importing back would be a
+            # cycle.
             pool=lambda: STATE.pool,
             connection=connection,
-        ),
-        auth=AuthSettings(
-            issuer_url=server_config.public_url,
-            resource_server_url=server_config.public_url,
-            # Declared explicitly rather than left to default in 3.0.  This
-            # service has no external identity provider: a bearer token is
-            # opaque and resolves only if its SHA-256 digest is a row in
-            # cm_api_tokens, so `User.resolve_token` is the whole check and
-            # there is no separate audience for the SDK to compare against.
-            # That is also why a token from another service sharing this
-            # database cannot work here — it is not in this table at all.
-            validate_token_resource=False,
-            # Left empty on purpose: the SDK enforces these globally, which would
-            # make every scope all-or-nothing.  _ScopeEnforcement checks per
-            # tool instead, so a read-only token can still read.
-            required_scopes=[],
-        ),
-    )
+        )
+        self.server = MCPServer(
+            "contact-manager",
+            instructions=(
+                "Address book, scoped to the authenticated user. A contact has one "
+                "identity (name, company, title, birthday, note, tags) and any number "
+                "of contact points -- phone numbers, emails, instant messaging ids, "
+                "postal addresses -- each with its own kind. "
+                "Use get_contact_card to read a person whole; use list_contacts and "
+                "search_contacts to find them; add_contact_point and friends to edit "
+                "how they can be reached. Search matches names, pinyin, company, note "
+                "and contact point values. "
+                "Every tool sees only the caller's own contacts; call whoami to see "
+                "who you are acting for."
+            ),
+            lifespan=lifespan,
+            middleware=[_PooledConnectionMiddleware()],
+            # The one verifier: agentplane's JwtTokenVerifier in console mode,
+            # the local token-table adapter in standalone mode.  Both come from
+            # the same source object the scope gate above the SDK resolves
+            # through, so a request verifies once.
+            token_verifier=self.verifier,
+            auth=auth_settings(
+                self.identity.issuer_url(self.server_config.public_url),
+                self.resource,
+            ),
+        )
+
+    def service_config(self) -> ServiceConfig:
+        """This service's MCP description: vocabulary, tool map, resource.
+
+        ``MCP_TOOL_SCOPES`` includes ``whoami`` spelled as ``NO_SCOPE``:
+        agentplane's policy refuses a tool name absent from the map, so the one
+        tool that needs no scope still has to be declared.
+        """
+        return ServiceConfig(
+            scopes=SCOPES,
+            tool_scopes=MCP_TOOL_SCOPES,
+            resource=self.resource,
+            service_name="contact-manager",
+        )
+
+    def transport_security(self) -> TransportSecuritySettings:
+        """The Host/Origin allowlist the SDK's DNS-rebinding guard checks.
+
+        DNS-rebinding protection is only switched on automatically for a
+        loopback bind host, so on a real hostname it has to be passed
+        explicitly or the endpoint is left unprotected.
+        """
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=self.server_config.effective_allowed_hosts(),
+            allowed_origins=self.server_config.effective_allowed_origins(),
+        )
+
+    def app(self) -> Any:
+        """The ASGI application: this service's endpoints over the assembly."""
+        return _ServiceEndpoints(
+            build_mcp_app(
+                self.server,
+                config=self.service_config(),
+                # The same source object the server verifies with: the scope
+                # gate resolves the credential first, and the SDK then answers
+                # from the request-scope memo instead of verifying twice.
+                verifier=self.verifier,
+                mcp_path=MCP_PATH,
+                # This service keeps no per-user projection row: identity is the
+                # token's subject, so there is nothing to resolve or create.
+                resolve_projection=False,
+                transport_security=self.transport_security(),
+            ),
+            self.server_config,
+            self.identity,
+        )
 
 
-mcp = build_server()
+ASSEMBLY = _Assembly()
+
+#: The server the tool decorators below register on.  Built from the process's
+#: own settings, so a console deployment's tools are served behind the console
+#: verifier and a standalone deployment's behind its token table.
+mcp = ASSEMBLY.server
 
 
 def _parse_date(raw: str) -> date:
@@ -646,12 +457,22 @@ async def whoami() -> dict:
     Returns the authenticated user's id and username together with the scopes
     granted to the presented token. Useful for confirming the session is
     operating on the right account.
+
+    ``user_id`` is the row-owner key the session writes with: the token's
+    ``sub`` in a console deployment, a local account id in a standalone one.
+    The username is reported only by a deployment that owns a local directory;
+    a console deployment has no user table of its own and answers ``None``
+    rather than reading one it does not maintain.
     """
     token = get_access_token()
-    user = await User.find_one(current_user_id())
+    user_id = current_user_id()
+    username = None
+    if not ASSEMBLY.identity.is_console:
+        user = await User.find_one(user_id)
+        username = user.username if user is not None else None
     return {
-        "user_id": user.id,
-        "username": user.username,
+        "user_id": user_id,
+        "username": username,
         "client_id": token.client_id if token else None,
         "scopes": list(token.scopes) if token else [],
         "expires_at": token.expires_at.isoformat()
@@ -1091,7 +912,7 @@ async def export_vcard(contact_id: int) -> dict:
 # ── Server entry point ───────────────────────────────────────────────────────
 
 
-def build_asgi_app():
+def build_asgi_app(assembly: _Assembly | None = None):
     """Build the ASGI application.
 
     Exposed as a module-level factory so uvicorn's multiprocess supervisor can
@@ -1101,26 +922,16 @@ def build_asgi_app():
 
     The pool is created in the lifespan, not here, because that runs inside the
     worker's event loop.
+
+    ``assembly`` defaults to the process's own; passing one is how a test
+    exercises a deployment shape (a console identity with a fake JWKS) without
+    rewriting the environment of a process that has already been assembled.
     """
-    server_config = get_server_config()
-    inner = mcp.streamable_http_app(
-        stateless_http=True,
-        host=server_config.bind_host,
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=server_config.effective_allowed_hosts(),
-            allowed_origins=server_config.effective_allowed_origins(),
-        ),
-    )
-    return _ScopeEnforcement(inner, server_config)
+    return (assembly or ASSEMBLY).app()
 
 
 def run_server() -> None:
     """Serve over Streamable HTTP.
-
-    DNS-rebinding protection is only switched on automatically for a loopback
-    bind host (``mcpserver/server.py:1144-1150``), so on a real hostname it has
-    to be passed explicitly or the endpoint is left unprotected.
 
     One worker pins the service to a single core and a single event loop, which
     is the throughput ceiling long before the database becomes one.  Workers

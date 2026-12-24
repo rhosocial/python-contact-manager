@@ -30,6 +30,14 @@ x-app: &app
     <<: *db-env
     CONTACT_BIND_HOST: 0.0.0.0
     CONTACT_BIND_PORT: "8000"
+    # Identity system: `local` issues and checks its own tokens; `agentplane`
+    # verifies JWTs from the shared authorization server against its JWKS.
+    # A console deployment sets SYSTEM=agentplane and the OAUTH_* block.
+    CONTACT_IDENTITY_SYSTEM: ${CONTACT_IDENTITY_SYSTEM:-local}
+    CONTACT_IDENTITY_OAUTH_ISSUER: ${CONTACT_IDENTITY_OAUTH_ISSUER:-}
+    CONTACT_IDENTITY_OAUTH_AUDIENCE: ${CONTACT_IDENTITY_OAUTH_AUDIENCE:-}
+    CONTACT_IDENTITY_OAUTH_JWKS_URI: ${CONTACT_IDENTITY_OAUTH_JWKS_URI:-}
+    CONTACT_IDENTITY_RESOURCE: ${CONTACT_IDENTITY_RESOURCE:-}
     # This is the OAuth resource identifier that issued tokens are bound to, so it
     # must be the URL a client actually dials.  On a real deployment it is the HTTPS
     # name in front of this container — and it also derives the default Host/Origin

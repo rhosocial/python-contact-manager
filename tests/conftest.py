@@ -104,13 +104,17 @@ async def tables_backend(tables) -> AsyncPostgresBackend:
 
 @pytest.fixture
 def as_user():
-    """Bind an identity for one test: ``with as_user(3): ...``."""
+    """Bind an identity for one test: ``with as_user("uuid-or-sub"): ...``.
+
+    The key is text in both identity modes, so a test binds the string it
+    expects the ownership predicate to carry — never an integer.
+    """
     from contextlib import contextmanager
 
     from contact_manager.identity import reset_cli_user, set_cli_user
 
     @contextmanager
-    def _bind(user_id: int):
+    def _bind(user_id: str):
         token = set_cli_user(user_id, "cm_test")
         try:
             yield user_id

@@ -18,9 +18,19 @@ pytest tests/ -v --cov=contact_manager
 | File | Needs a database | Covers |
 |---|---|---|
 | `test_offline.py` | no | identity context, generated SQL, DDL, validation, pinyin derivation |
-| `test_scopes.py` | no | per-tool scope gate, exercised over ASGI directly |
+| `test_identity.py` | no | identity-mode selection, credential-source selection, `sub`-keyed rows, text-column DDL |
+| `test_scopes.py` | no | ASGI-level 401 / per-tool 403, PRM, manifest, probes, request-body cap |
 | `test_live.py` | yes | accounts, credentials, CRUD, points, search, the isolation matrix |
 | `test_cli.py` | yes | real subprocess: envelope, exit codes, cross-user refusal |
+
+`test_scopes.py` asserts the application the deployment actually serves
+(agentplane's `build_mcp_app` plus this service's anonymous endpoints), not a
+private copy of the gate.  The one thing it cannot reach is tool *dispatch*:
+below the gate sits the SDK's session manager, which needs a running lifespan, so
+the allowed path is asserted over the composed gate with a recorder as its inner
+app.  `test_identity.py` builds console identities explicitly rather than
+rewriting the process environment, because the module-level assembly is built
+once at import.
 
 ## Test Database
 

@@ -21,3 +21,13 @@ class AccountClosed(ContactManagerError):
 
 class UsernameTaken(ContactManagerError):
     """Account creation collided with an existing username."""
+
+
+class ConfigurationError(ContactManagerError):
+    """The environment describes a deployment this process cannot serve.
+
+    Raised while reading the settings, never per request: a process whose
+    identity block names two systems, or names none of the coordinates the one
+    it selected needs, cannot answer a single call correctly, and failing at
+    startup is the only moment an operator can still fix it.
+    """
