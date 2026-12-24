@@ -2,7 +2,7 @@
 """This service's credential source: a bearer token from ``cm_api_tokens``.
 
 The only thing that decides who is calling.  It exists so the service can use
-``rhosocial-mcpserver``'s identity, ownership and isolation without adopting
+``rhosocial.agentplane``'s identity, ownership and isolation without adopting
 its OAuth machinery, and so the one credential check in this codebase has a
 single implementation -- ``User.resolve_token`` -- that the CLI, the HTTP path
 and this all go through.
@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from mcp.server.auth.provider import AccessToken
-from rhosocial.mcpserver import SELF_ISSUED, Principal
+from rhosocial.agentplane.security import SELF_ISSUED, Principal
 
 from contact_manager.errors import ContactManagerError, Unauthenticated
 from contact_manager.models.token import ApiToken, hash_token
@@ -36,7 +36,7 @@ async def _null_scope():
 class ApiTokenCredentialSource:
     """Resolves ``Authorization: Bearer <token>`` against ``cm_api_tokens``.
 
-    Satisfies ``rhosocial.mcpserver.CredentialSource`` structurally: no base
+    Satisfies ``rhosocial.agentplane.security.CredentialSource`` structurally: no base
     class, no configuration object, one imported resolver.  That is the point --
     a service that checked its own tokens must not have to learn anything about
     the MCP library's internals to plug in.
