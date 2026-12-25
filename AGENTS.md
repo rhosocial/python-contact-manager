@@ -48,7 +48,7 @@ src/contact_manager/
 
 ## Identity modes
 
-One deployment selects exactly one system with `CONTACT_IDENTITY_SYSTEM`; the
+One deployment selects exactly one system with `RHOSOCIAL_CONTACT_IDENTITY_SYSTEM`; the
 rest of that block is only read by the mode that uses it.  Supplying the other
 mode's coordinates is a startup error, never something to ignore.
 
@@ -63,13 +63,16 @@ mode's coordinates is a startup error, never something to ignore.
 Canonical environment names (prefix changes between applications, nothing else):
 
 ```
-CONTACT_IDENTITY_SYSTEM=local|agentplane
-CONTACT_IDENTITY_OAUTH_ISSUER=…                      # agentplane, required
-CONTACT_IDENTITY_OAUTH_AUDIENCE=contact              # default: contact
-CONTACT_IDENTITY_OAUTH_JWKS_URI=…                    # default: issuer + /protocol/openid-connect/certs
-CONTACT_IDENTITY_RESOURCE=https://host/mcp           # default: CONTACT_PUBLIC_URL + /mcp
-CONTACT_PUBLIC_URL=https://host
+RHOSOCIAL_CONTACT_IDENTITY_SYSTEM=local|agentplane
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER=…                      # agentplane, required
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE=contact              # default: contact
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_JWKS_URI=…                    # default: issuer + /protocol/openid-connect/certs
+RHOSOCIAL_CONTACT_IDENTITY_RESOURCE=https://host/mcp           # default: RHOSOCIAL_CONTACT_PUBLIC_URL + /mcp
+RHOSOCIAL_CONTACT_PUBLIC_URL=https://host
 ```
+
+The pre-brand `CONTACT_<FIELD>` names are accepted as aliases for one release:
+the branded name wins when both are set, and a read alias is logged.
 
 ## Hard rules
 
@@ -139,7 +142,7 @@ cross-user data leak.
    bound to this service by construction, so there is no `aud` confusion and
    revocation is immediate. Console mode replaces it with a short-lived JWT
    verified against the issuer's JWKS (asymmetric algorithms only, no `HS*`),
-   with `aud` compared exactly to `CONTACT_IDENTITY_OAUTH_AUDIENCE` and no
+   with `aud` compared exactly to `RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE` and no
    request-path round trip to the issuer.
 
 9. **Resolve the `Contact` before writing a `ContactPoint`.** `UserOwnedMixin`

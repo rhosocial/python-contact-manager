@@ -75,7 +75,7 @@ HTTP 请求
 
 ## 身份模式
 
-`CONTACT_IDENTITY_SYSTEM` 只能选一个；另一种模式的坐标出现即启动失败，不会被忽略。
+`RHOSOCIAL_CONTACT_IDENTITY_SYSTEM` 只能选一个；另一种模式的坐标出现即启动失败，不会被忽略。
 
 | | `local`（standalone） | `agentplane`（console） |
 |---|---|---|
@@ -89,12 +89,12 @@ HTTP 请求
 规范化环境变量（跨应用只有前缀不同）：
 
 ```
-CONTACT_IDENTITY_SYSTEM=local|agentplane
-CONTACT_IDENTITY_OAUTH_ISSUER=…                       # agentplane 必填
-CONTACT_IDENTITY_OAUTH_AUDIENCE=contact               # 默认 contact
-CONTACT_IDENTITY_OAUTH_JWKS_URI=…                     # 默认 issuer + /protocol/openid-connect/certs
-CONTACT_IDENTITY_RESOURCE=https://host/mcp            # 默认 CONTACT_PUBLIC_URL + /mcp
-CONTACT_PUBLIC_URL=https://host
+RHOSOCIAL_CONTACT_IDENTITY_SYSTEM=local|agentplane
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER=…                       # agentplane 必填
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE=contact               # 默认 contact
+RHOSOCIAL_CONTACT_IDENTITY_OAUTH_JWKS_URI=…                     # 默认 issuer + /protocol/openid-connect/certs
+RHOSOCIAL_CONTACT_IDENTITY_RESOURCE=https://host/mcp            # 默认 RHOSOCIAL_CONTACT_PUBLIC_URL + /mcp
+RHOSOCIAL_CONTACT_PUBLIC_URL=https://host
 ```
 
 **行所有者是文本，两种模式共用一个列类型**：console 存令牌 `sub`，standalone 存本地
@@ -156,18 +156,20 @@ contact-manager-setup-db
 
 | 变量 | 说明 |
 |---|---|
-| `CONTACT_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | 数据库连接 |
-| `CONTACT_IDENTITY_SYSTEM` | `local`（默认）或 `agentplane` |
-| `CONTACT_IDENTITY_OAUTH_ISSUER` / `_AUDIENCE` / `_JWKS_URI` | console 模式的发行者、受众（默认 `contact`）、密钥地址（默认 issuer + Keycloak 路径） |
-| `CONTACT_IDENTITY_RESOURCE` | console 模式的 RFC 8707 资源标识，默认 `CONTACT_PUBLIC_URL` + `/mcp` |
-| `CONTACT_TOKEN` | standalone 本地调用者的 Bearer 令牌（明文仅此一份，库里只存哈希） |
-| `CONTACT_TOKEN_FILE` | 令牌文件路径，**优先于** `CONTACT_TOKEN`；可 `chmod 600` |
-| `CONTACT_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
-| `CONTACT_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
-| `CONTACT_ALLOWED_HOSTS` / `_ALLOWED_ORIGINS` | DNS rebinding 防护白名单 |
-| `CONTACT_WORKERS` / `_POOL_MAX` | 吞吐；**连接数 = 副本数 × workers × pool_max** |
+| `RHOSOCIAL_CONTACT_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | 数据库连接 |
+| `RHOSOCIAL_CONTACT_IDENTITY_SYSTEM` | `local`（默认）或 `agentplane` |
+| `RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER` / `_AUDIENCE` / `_JWKS_URI` | console 模式的发行者、受众（默认 `contact`）、密钥地址（默认 issuer + Keycloak 路径） |
+| `RHOSOCIAL_CONTACT_IDENTITY_RESOURCE` | console 模式的 RFC 8707 资源标识，默认 `RHOSOCIAL_CONTACT_PUBLIC_URL` + `/mcp` |
+| `RHOSOCIAL_CONTACT_TOKEN` | standalone 本地调用者的 Bearer 令牌（明文仅此一份，库里只存哈希） |
+| `RHOSOCIAL_CONTACT_TOKEN_FILE` | 令牌文件路径，**优先于** `RHOSOCIAL_CONTACT_TOKEN`；可 `chmod 600` |
+| `RHOSOCIAL_CONTACT_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
+| `RHOSOCIAL_CONTACT_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
+| `RHOSOCIAL_CONTACT_ALLOWED_HOSTS` / `_ALLOWED_ORIGINS` | DNS rebinding 防护白名单 |
+| `RHOSOCIAL_CONTACT_WORKERS` / `_POOL_MAX` | 吞吐；**连接数 = 副本数 × workers × pool_max** |
 
-`CONTACT_TOKEN_FILE` 更安全：导出到环境变量的值在 `/proc/<pid>/environ` 里可见，
+无品牌前缀的旧名（如 `CONTACT_TOKEN`）在本次发布仍作为别名接受，下个版本移除。
+
+`RHOSOCIAL_CONTACT_TOKEN_FILE` 更安全：导出到环境变量的值在 `/proc/<pid>/environ` 里可见，
 文件可以只让本人读。
 
 ## 应用清单、健康探针与发现文档

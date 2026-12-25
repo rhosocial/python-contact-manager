@@ -11,16 +11,16 @@
 # This file provisions its own `postgres` service, which is the right default for
 # local development.  In production contact-manager shares a database with
 # schedule-manager — the `cm_` prefix is what keeps the two sets of tables apart —
-# so drop the `postgres` service and point CONTACT_DB_HOST at that instance.
+# so drop the `postgres` service and point RHOSOCIAL_CONTACT_DB_HOST at that instance.
 # `contact-manager-setup-db` only ever creates or drops `cm_`-prefixed tables
 # (see tables.py), so running both services against one database is safe.
 
 x-db-env: &db-env
-  CONTACT_DB_HOST: ${CONTACT_DB_HOST:-postgres}
-  CONTACT_DB_PORT: "5432"
-  CONTACT_DB_NAME: ${CONTACT_DB_NAME:-contact_manager_db}
-  CONTACT_DB_USER: ${CONTACT_DB_USER:-postgres}
-  CONTACT_DB_PASSWORD: ${CONTACT_DB_PASSWORD:?set CONTACT_DB_PASSWORD in .env}
+  RHOSOCIAL_CONTACT_DB_HOST: ${RHOSOCIAL_CONTACT_DB_HOST:-postgres}
+  RHOSOCIAL_CONTACT_DB_PORT: "5432"
+  RHOSOCIAL_CONTACT_DB_NAME: ${RHOSOCIAL_CONTACT_DB_NAME:-contact_manager_db}
+  RHOSOCIAL_CONTACT_DB_USER: ${RHOSOCIAL_CONTACT_DB_USER:-postgres}
+  RHOSOCIAL_CONTACT_DB_PASSWORD: ${RHOSOCIAL_CONTACT_DB_PASSWORD:?set RHOSOCIAL_CONTACT_DB_PASSWORD in .env}
 
 x-app: &app
   image: contact-manager:local
@@ -28,43 +28,43 @@ x-app: &app
     context: .
   environment:
     <<: *db-env
-    CONTACT_BIND_HOST: 0.0.0.0
-    CONTACT_BIND_PORT: "8000"
+    RHOSOCIAL_CONTACT_BIND_HOST: 0.0.0.0
+    RHOSOCIAL_CONTACT_BIND_PORT: "8000"
     # Identity system: `local` issues and checks its own tokens; `agentplane`
     # verifies JWTs from the shared authorization server against its JWKS.
     # A console deployment sets SYSTEM=agentplane and the OAUTH_* block.
-    CONTACT_IDENTITY_SYSTEM: ${CONTACT_IDENTITY_SYSTEM:-local}
-    CONTACT_IDENTITY_OAUTH_ISSUER: ${CONTACT_IDENTITY_OAUTH_ISSUER:-}
-    CONTACT_IDENTITY_OAUTH_AUDIENCE: ${CONTACT_IDENTITY_OAUTH_AUDIENCE:-}
-    CONTACT_IDENTITY_OAUTH_JWKS_URI: ${CONTACT_IDENTITY_OAUTH_JWKS_URI:-}
-    CONTACT_IDENTITY_RESOURCE: ${CONTACT_IDENTITY_RESOURCE:-}
+    RHOSOCIAL_CONTACT_IDENTITY_SYSTEM: ${RHOSOCIAL_CONTACT_IDENTITY_SYSTEM:-local}
+    RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER: ${RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER:-}
+    RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE: ${RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE:-}
+    RHOSOCIAL_CONTACT_IDENTITY_OAUTH_JWKS_URI: ${RHOSOCIAL_CONTACT_IDENTITY_OAUTH_JWKS_URI:-}
+    RHOSOCIAL_CONTACT_IDENTITY_RESOURCE: ${RHOSOCIAL_CONTACT_IDENTITY_RESOURCE:-}
     # This is the OAuth resource identifier that issued tokens are bound to, so it
     # must be the URL a client actually dials.  On a real deployment it is the HTTPS
     # name in front of this container — and it also derives the default Host/Origin
-    # allowlist, so a proxy that rewrites Host needs CONTACT_ALLOWED_HOSTS as well.
-    CONTACT_PUBLIC_URL: ${CONTACT_PUBLIC_URL:-http://localhost:8000}
-    CONTACT_ALLOWED_HOSTS: ${CONTACT_ALLOWED_HOSTS:-}
-    CONTACT_ALLOWED_ORIGINS: ${CONTACT_ALLOWED_ORIGINS:-}
-    CONTACT_LOG_LEVEL: ${CONTACT_LOG_LEVEL:-WARNING}
+    # allowlist, so a proxy that rewrites Host needs RHOSOCIAL_CONTACT_ALLOWED_HOSTS as well.
+    RHOSOCIAL_CONTACT_PUBLIC_URL: ${RHOSOCIAL_CONTACT_PUBLIC_URL:-http://localhost:8000}
+    RHOSOCIAL_CONTACT_ALLOWED_HOSTS: ${RHOSOCIAL_CONTACT_ALLOWED_HOSTS:-}
+    RHOSOCIAL_CONTACT_ALLOWED_ORIGINS: ${RHOSOCIAL_CONTACT_ALLOWED_ORIGINS:-}
+    RHOSOCIAL_CONTACT_LOG_LEVEL: ${RHOSOCIAL_CONTACT_LOG_LEVEL:-WARNING}
     # One worker per core is the throughput ceiling; each one opens its own pool.
-    CONTACT_WORKERS: ${CONTACT_WORKERS:-1}
-    CONTACT_POOL_MIN: ${CONTACT_POOL_MIN:-1}
-    CONTACT_POOL_MAX: ${CONTACT_POOL_MAX:-10}
+    RHOSOCIAL_CONTACT_WORKERS: ${RHOSOCIAL_CONTACT_WORKERS:-1}
+    RHOSOCIAL_CONTACT_POOL_MIN: ${RHOSOCIAL_CONTACT_POOL_MIN:-1}
+    RHOSOCIAL_CONTACT_POOL_MAX: ${RHOSOCIAL_CONTACT_POOL_MAX:-10}
 
 services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${CONTACT_DB_NAME:-contact_manager_db}
-      POSTGRES_USER: ${CONTACT_DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${CONTACT_DB_PASSWORD:?set CONTACT_DB_PASSWORD in .env}
+      POSTGRES_DB: ${RHOSOCIAL_CONTACT_DB_NAME:-contact_manager_db}
+      POSTGRES_USER: ${RHOSOCIAL_CONTACT_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${RHOSOCIAL_CONTACT_DB_PASSWORD:?set RHOSOCIAL_CONTACT_DB_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       # The server is useless without this, and without -d pg_isready answers
       # "accepting" during the brief window before the real server is up.
-      test: ["CMD-SHELL", "pg_isready -U ${CONTACT_DB_USER:-postgres} -d ${CONTACT_DB_NAME:-contact_manager_db}"]
+      test: ["CMD-SHELL", "pg_isready -U ${RHOSOCIAL_CONTACT_DB_USER:-postgres} -d ${RHOSOCIAL_CONTACT_DB_NAME:-contact_manager_db}"]
       interval: 5s
       timeout: 3s
       retries: 20
