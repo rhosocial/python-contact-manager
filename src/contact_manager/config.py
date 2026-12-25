@@ -1,13 +1,24 @@
 """Runtime configuration, loaded from environment variables with .env fallback.
 
+Every deployment value is named ``<BRAND>_CONTACT_<FIELD>`` (rule 5 of
+deploy/CONFIGURATION-POLICY.md).  ``<BRAND>`` is not compiled in: the bootstrap
+``APP_BRAND`` (default ``RHOSOCIAL``) is read in exactly one place,
+:meth:`EnvironmentNames.from_environment`, and every other name is composed
+from it — a deployer running under ``APP_BRAND=ACME`` reads
+``ACME_CONTACT_…`` without patching code.
+
+The pre-brand spelling ``CONTACT_<FIELD>`` is still read, through the same
+accessor, as a one-release alias: the branded name wins when both are set, an
+alias use is logged once, and the alias is removed in the next release.
+
 Four groups:
 
-* database connection — ``CONTACT_DB_*``
-* bearer token for local callers — ``CONTACT_TOKEN`` / ``CONTACT_TOKEN_FILE``
-* remote server — ``CONTACT_BIND_*``, ``CONTACT_PUBLIC_URL``
-* identity system — ``CONTACT_IDENTITY_*``
+* database connection — ``<BRAND>_CONTACT_DB_*``
+* bearer token for local callers — ``<BRAND>_CONTACT_TOKEN`` / ``…_TOKEN_FILE``
+* remote server — ``<BRAND>_CONTACT_BIND_*``, ``…_PUBLIC_URL``
+* identity system — ``<BRAND>_CONTACT_IDENTITY_*``
 
-The identity selector is the strict one: ``CONTACT_IDENTITY_SYSTEM`` names
+The identity selector is the strict one: ``…_CONTACT_IDENTITY_SYSTEM`` names
 exactly one system, and supplying the coordinates of the other is an error
 rather than something to ignore.  A process that holds both can be switched
 per request by accident, and no request may choose its own identity system.
@@ -32,22 +43,34 @@ from rhosocial.activerecord.logging.formatter import ActiveRecordFormatter
 
 from .errors import ConfigurationError
 
-DB_ENV_VARS = (
-    "CONTACT_DB_HOST",
-    "CONTACT_DB_PORT",
-    "CONTACT_DB_NAME",
-    "CONTACT_DB_USER",
-    "CONTACT_DB_PASSWORD",
+log = logging.getLogger(__name__)
+
+#: The brand a deployment runs under when it says nothing.  Not compiled in:
+#: ``APP_BRAND`` selects it, and every name below is composed from that value.
+DEFAULT_BRAND = "RHOSOCIAL"
+
+#: The application segment of every environment name this service owns.
+APP_FIELD_CODE = "CONTACT"
+
+#: Field names, not variable names.  The brand and the application segment are
+#: composed onto them in :class:`EnvironmentNames`, so this is the one place a
+#: field is spelled and every reader gets the deployment's own prefix.
+DB_FIELDS = (
+    "DB_HOST",
+    "DB_PORT",
+    "DB_NAME",
+    "DB_USER",
+    "DB_PASSWORD",
 )
 
-TOKEN_ENV_VARS = ("CONTACT_TOKEN", "CONTACT_TOKEN_FILE")
+TOKEN_FIELDS = ("TOKEN_FILE", "TOKEN")
 
-SERVER_ENV_VARS = (
-    "CONTACT_BIND_HOST",
-    "CONTACT_BIND_PORT",
-    "CONTACT_PUBLIC_URL",
-    "CONTACT_ALLOWED_HOSTS",
-    "CONTACT_ALLOWED_ORIGINS",
+SERVER_FIELDS = (
+    "BIND_HOST",
+    "BIND_PORT",
+    "PUBLIC_URL",
+    "ALLOWED_HOSTS",
+    "ALLOWED_ORIGINS",
 )
 
 
@@ -67,6 +90,82 @@ def _ensure_env_loaded() -> None:
         load_dotenv(env_path, override=False)
 
 
+# ── Environment names ────────────────────────────────────────────────────────
+#
+# Rule 5 of deploy/CONFIGURATION-POLICY.md: every variable this family reads is
+# ``<BRAND>_<APP>_<FIELD>``, and ``<BRAND>`` is not compiled in.  ``APP_BRAND``
+# (default ``RHOSOCIAL``) is the one bootstrap value; it is read here and
+# nowhere else, and every other name is composed from it.  A deployment that
+# has not adopted a brand keeps reading the names it always read, because the
+# pre-brand spelling remains an alias for one release.
+
+
+@dataclass(frozen=True)
+class EnvironmentNames:
+    """The environment names of one deployment, composed from its brand.
+
+    The brand is a value, not an argument threaded through every reader: once
+    :meth:`from_environment` has chosen it, every key this service reads is
+    :meth:`branded` or :meth:`legacy` away, so a caller cannot read one
+    brand's name with another brand's prefix.
+
+    The alias is a deliberate one-release bridge.  :meth:`value` tries the
+    branded name first and falls back to ``CONTACT_<FIELD>`` only when the
+    branded one is absent *or empty*: a compose file that passes
+    ``${VAR:-}`` must not blank out a value an existing ``.env`` still holds.
+    """
+
+    brand: str = DEFAULT_BRAND
+
+    @classmethod
+    def from_environment(cls) -> "EnvironmentNames":
+        """Read ``APP_BRAND`` once, for one configuration read."""
+        _ensure_env_loaded()
+        brand = (os.environ.get("APP_BRAND") or "").strip()
+        return cls(brand=brand or DEFAULT_BRAND)
+
+    def branded(self, field: str) -> str:
+        """``<BRAND>_CONTACT_<FIELD>``: the name the platform owns."""
+        return f"{self.brand}_{APP_FIELD_CODE}_{field}"
+
+    def legacy(self, field: str) -> str:
+        """``CONTACT_<FIELD>``: the alias this rename ships for one release."""
+        return f"{APP_FIELD_CODE}_{field}"
+
+    def value(self, field: str) -> Optional[str]:
+        """Read one deployment value: branded first, aliased only as a fallback."""
+        value = os.environ.get(f"{self.brand}_{APP_FIELD_CODE}_{field}")
+        if value:
+            return value
+        alias = os.environ.get(f"{APP_FIELD_CODE}_{field}")
+        if alias:
+            _report_legacy(self.legacy(field), self.branded(field))
+            return alias
+        return value
+
+    def read(self, field: str, fallback: str = "") -> str:
+        """The value, or ``fallback`` when the deployment said nothing."""
+        value = self.value(field)
+        return fallback if value is None else value
+
+
+@lru_cache(maxsize=None)
+def _report_legacy(alias: str, branded: str) -> None:
+    """Say once per process that an alias still answers.
+
+    Once, not per read: this module is consulted on every pool creation and
+    every server start, and a warning repeated there would be noise rather than
+    a migration reminder.  ``lru_cache`` rather than a module flag: a flag
+    needs ``global``, and the cache is keyed by what was reported.
+    """
+    log.warning(
+        "%s is deprecated; set %s instead. The alias is removed in the next "
+        "release.",
+        alias,
+        branded,
+    )
+
+
 class _QuietOrm(logging.Filter):
     """Drop low-severity records from the ORM, whatever level it sets for itself."""
 
@@ -84,8 +183,8 @@ def configure_logging() -> None:
     """Quiet the ORM down.
 
     Its default level is DEBUG and it logs every statement, which would bury the
-    JSON envelope the CLI contract promises on stdout.  ``CONTACT_LOG_LEVEL``
-    overrides.
+    JSON envelope the CLI contract promises on stdout.
+    ``<BRAND>_CONTACT_LOG_LEVEL`` overrides.
 
     The ORM's logging is not configured the ordinary way, and every obvious
     approach silently does nothing:
@@ -109,7 +208,7 @@ def configure_logging() -> None:
     already handed out is corrected the next time it is asked for; the pass at
     the end covers the ones that already exist.
     """
-    raw = os.environ.get("CONTACT_LOG_LEVEL", "WARNING").upper()
+    raw = EnvironmentNames.from_environment().read("LOG_LEVEL", "WARNING").upper()
     level = getattr(logging, raw, None)
     if not isinstance(level, int):
         level = logging.WARNING
@@ -181,8 +280,8 @@ def _orm_loggers():
 
 
 
-def _require(names: tuple[str, ...], *, what: str) -> None:
-    missing = [name for name in names if not os.environ.get(name)]
+def _require(names: EnvironmentNames, fields: tuple[str, ...], *, what: str) -> None:
+    missing = [names.branded(field) for field in fields if not names.value(field)]
     if missing:
         raise DatabaseError(
             f"Missing {what}: "
@@ -196,37 +295,39 @@ def _require(names: tuple[str, ...], *, what: str) -> None:
 
 def get_db_config() -> PostgresConnectionConfig:
     """Get database connection config from environment variables."""
-    _ensure_env_loaded()
-    _require(DB_ENV_VARS, what="database configuration")
+    names = EnvironmentNames.from_environment()
+    _require(names, DB_FIELDS, what="database configuration")
     return PostgresConnectionConfig(
-        host=os.environ["CONTACT_DB_HOST"],
-        port=int(os.environ["CONTACT_DB_PORT"]),
-        database=os.environ["CONTACT_DB_NAME"],
-        username=os.environ["CONTACT_DB_USER"],
-        password=os.environ["CONTACT_DB_PASSWORD"],
+        host=names.read("DB_HOST"),
+        port=int(names.read("DB_PORT")),
+        database=names.read("DB_NAME"),
+        username=names.read("DB_USER"),
+        password=names.read("DB_PASSWORD"),
     )
 
 
 def get_token() -> Optional[str]:
     """Return the bearer token for a local caller, or ``None`` if none is set.
 
-    ``CONTACT_TOKEN_FILE`` is preferred over ``CONTACT_TOKEN`` when both are
+    ``<BRAND>_CONTACT_TOKEN_FILE`` is preferred over ``…_TOKEN`` when both are
     present: the file can be chmod 600, whereas a value exported into the
     environment is visible in ``/proc/<pid>/environ`` and to anything that can
     read the shell.  Neither should ever be committed — put the token in the
     client's own config, and have opencode substitute ``{env:VAR}``.
     """
-    _ensure_env_loaded()
-    path = os.environ.get("CONTACT_TOKEN_FILE")
+    names = EnvironmentNames.from_environment()
+    path = names.value("TOKEN_FILE")
     if path:
         resolved = Path(path).expanduser()
         if not resolved.exists():
-            raise DatabaseError(f"CONTACT_TOKEN_FILE points at a missing file: {resolved}")
+            raise DatabaseError(
+                f"{names.branded('TOKEN_FILE')} points at a missing file: {resolved}"
+            )
         token = resolved.read_text(encoding="utf-8").strip()
         if not token:
-            raise DatabaseError(f"CONTACT_TOKEN_FILE is empty: {resolved}")
+            raise DatabaseError(f"{names.branded('TOKEN_FILE')} is empty: {resolved}")
         return token
-    token = (os.environ.get("CONTACT_TOKEN") or "").strip()
+    token = (names.value("TOKEN") or "").strip()
     return token or None
 
 
@@ -241,29 +342,34 @@ class PoolConfigValues:
 
     min_size: int = 1
     max_size: int = 10
-    #: Note: with ``CONTACT_WORKERS > 1`` every worker opens its own pool, so
-    #: the server needs ``workers * max_size`` connections in total.
+    #: Note: with ``<BRAND>_CONTACT_WORKERS > 1`` every worker opens its own
+    #: pool, so the server needs ``workers * max_size`` connections in total.
 
 
 def get_pool_config() -> "PoolConfigValues":
-    _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     try:
         return PoolConfigValues(
-            min_size=int(os.environ.get("CONTACT_POOL_MIN", "1")),
-            max_size=int(os.environ.get("CONTACT_POOL_MAX", "10")),
+            min_size=int(names.read("POOL_MIN", "1")),
+            max_size=int(names.read("POOL_MAX", "10")),
         )
     except ValueError as e:
-        raise DatabaseError(f"Invalid CONTACT_POOL_MIN/MAX: {e}") from e
+        raise DatabaseError(
+            f"Invalid {names.branded('POOL_MIN')}/{names.branded('POOL_MAX')}: {e}"
+        ) from e
 
 
 def apply_cli_defaults() -> None:
     """Defaults a CLI process wants, applied before anything reads them.
 
     A CLI invocation is short-lived and uses one connection, so pool warmup
-    would only cost an extra connect.  ``setdefault`` rather than assignment:
-    an operator who set ``CONTACT_POOL_MIN`` keeps their value.
+    would only cost an extra connect.  Only a deployment that said nothing gets
+    the CLI default: an operator who set the pool minimum keeps their value,
+    under either the branded name or the legacy alias.
     """
-    os.environ.setdefault("CONTACT_POOL_MIN", "0")
+    names = EnvironmentNames.from_environment()
+    if names.value("POOL_MIN") is None:
+        os.environ[f"{names.brand}_{APP_FIELD_CODE}_POOL_MIN"] = "0"
 
 
 @dataclass(frozen=True)
@@ -319,43 +425,43 @@ def get_server_config() -> ServerConfig:
     """Read the remote-server settings, falling back to loopback defaults.
 
     Nothing here is required to import the package; ``run_server`` is what needs
-    them.  ``CONTACT_PUBLIC_URL`` must be the externally reachable URL — it is
-    what gets published as the resource identifier (see
+    them.  ``<BRAND>_CONTACT_PUBLIC_URL`` must be the externally reachable
+    URL — it is what gets published as the resource identifier (see
     :class:`IdentityConfig`) and therefore what access tokens are bound to.
     """
-    _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     return ServerConfig(
-        bind_host=os.environ.get("CONTACT_BIND_HOST", "127.0.0.1"),
-        bind_port=int(os.environ.get("CONTACT_BIND_PORT", "8000")),
-        public_url=os.environ.get("CONTACT_PUBLIC_URL", "http://127.0.0.1:8000"),
-        allowed_hosts=_split_list(os.environ.get("CONTACT_ALLOWED_HOSTS", "")),
-        allowed_origins=_split_list(os.environ.get("CONTACT_ALLOWED_ORIGINS", "")),
+        bind_host=names.read("BIND_HOST", "127.0.0.1"),
+        bind_port=int(names.read("BIND_PORT", "8000")),
+        public_url=names.read("PUBLIC_URL", "http://127.0.0.1:8000"),
+        allowed_hosts=_split_list(names.read("ALLOWED_HOSTS")),
+        allowed_origins=_split_list(names.read("ALLOWED_ORIGINS")),
     )
 
 
 def get_worker_count() -> int:
     """Uvicorn worker processes. One worker is a single event loop on one core.
 
-    ``CONTACT_WORKERS`` raises that ceiling; each worker opens its own pool, so
-    the server needs ``workers * CONTACT_POOL_MAX`` connections in total.
+    ``<BRAND>_CONTACT_WORKERS`` raises that ceiling; each worker opens its own
+    pool, so the server needs ``workers * <BRAND>_CONTACT_POOL_MAX``
+    connections in total.
     """
-    _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     try:
-        workers = int(os.environ.get("CONTACT_WORKERS", "1"))
+        workers = int(names.read("WORKERS", "1"))
     except ValueError:
         workers = 1
     return max(1, workers)
 
 
 def get_uvicorn_log_level() -> str:
-    """The uvicorn log level, ``CONTACT_UVICORN_LOG_LEVEL``.
+    """The uvicorn log level, ``<BRAND>_CONTACT_UVICORN_LOG_LEVEL``.
 
-    Separate from ``CONTACT_LOG_LEVEL``: this one is uvicorn's own setting, read
-    before the process serves anything, and it has to be a level uvicorn knows
-    rather than the name :func:`configure_logging` would resolve.
+    Separate from ``…_CONTACT_LOG_LEVEL``: this one is uvicorn's own setting,
+    read before the process serves anything, and it has to be a level uvicorn
+    knows rather than the name :func:`configure_logging` would resolve.
     """
-    _ensure_env_loaded()
-    return os.environ.get("CONTACT_UVICORN_LOG_LEVEL", "warning")
+    return EnvironmentNames.from_environment().read("UVICORN_LOG_LEVEL", "warning")
 
 
 def get_deploy_environment(overrides: dict[str, str]) -> dict[str, str]:
@@ -373,24 +479,24 @@ def get_deploy_environment(overrides: dict[str, str]) -> dict[str, str]:
 # ── Identity ─────────────────────────────────────────────────────────────────
 #
 # One codebase, two deployment modes.  The names below are the canonical
-# ``<APP>_IDENTITY_*`` block every member of this family reads; only the prefix
-# changes between applications, so an operator moving between them reads the
-# same keys.
+# ``<BRAND>_CONTACT_IDENTITY_*`` block every member of this family reads; only
+# the application segment changes between applications, so an operator moving
+# between them reads the same shape of key.
 
 #: The mode selector and the coordinates of the ``agentplane`` mode.  Listed as
 #: one tuple because a deployment may set none or all of them, never a subset.
-IDENTITY_ENV_VARS = (
-    "CONTACT_IDENTITY_SYSTEM",
-    "CONTACT_IDENTITY_OAUTH_ISSUER",
-    "CONTACT_IDENTITY_OAUTH_AUDIENCE",
-    "CONTACT_IDENTITY_OAUTH_JWKS_URI",
-    "CONTACT_IDENTITY_RESOURCE",
+IDENTITY_FIELDS = (
+    "IDENTITY_SYSTEM",
+    "IDENTITY_OAUTH_ISSUER",
+    "IDENTITY_OAUTH_AUDIENCE",
+    "IDENTITY_OAUTH_JWKS_URI",
+    "IDENTITY_RESOURCE",
 )
 
 #: Keys that only exist for the ``agentplane`` mode.  Setting one of them under
 #: ``local`` is a configuration error, not something to ignore: it describes a
 #: console deployment whose tokens this process would not verify.
-OAUTH_ENV_VARS = IDENTITY_ENV_VARS[1:]
+OAUTH_FIELDS = IDENTITY_FIELDS[1:]
 
 #: Keycloak's JWKS lives at this fixed path below the realm; the issuer plus
 #: this suffix is the default, so a console deployment normally names only the
@@ -420,19 +526,25 @@ class IdentitySystem(StrEnum):
     AGENTPLANE = "agentplane"
 
     @classmethod
-    def parse(cls, value: str) -> "IdentitySystem":
-        """Read the selector, refusing anything that is not a registered mode."""
+    def parse(cls, value: str, *, setting: str = "") -> "IdentitySystem":
+        """Read the selector, refusing anything that is not a registered mode.
+
+        ``setting`` is the deployment's own name for the selector, supplied by
+        the caller that already composed it, so a refusal points at the variable
+        the operator actually sets (``ACME_CONTACT_IDENTITY_SYSTEM``).
+        """
+        name = setting or "the identity-system selector"
         selected = (value or "").strip().lower()
         if not selected:
             raise ConfigurationError(
-                "CONTACT_IDENTITY_SYSTEM must name one identity system; "
+                f"{name} must name one identity system; "
                 f"choose one of: {cls.allowed()}"
             )
         try:
             return cls(selected)
         except ValueError as exc:
             raise ConfigurationError(
-                f"CONTACT_IDENTITY_SYSTEM={value!r} is not a registered identity "
+                f"{name}={value!r} is not a registered identity "
                 f"system; choose one of: {cls.allowed()}"
             ) from exc
 
@@ -452,9 +564,9 @@ class IdentityConfig:
 
     ``resource`` is the RFC 8707 identifier of the MCP endpoint — the URL a
     client dials, not the container's internal address.  ``agentplane`` requires
-    it (``CONTACT_IDENTITY_RESOURCE`` or ``<public url>/mcp``); ``local`` derives
-    it from ``CONTACT_PUBLIC_URL`` at assembly time, so ``None`` is the right
-    value there.
+    it (``…_CONTACT_IDENTITY_RESOURCE`` or ``<public url>/mcp``); ``local``
+    derives it from ``…_CONTACT_PUBLIC_URL`` at assembly time, so ``None`` is
+    the right value there.
 
     ``issuer`` is the authorization server for ``agentplane`` mode.  In
     ``local`` mode there is none: this service minted the token itself, so
@@ -477,37 +589,45 @@ class IdentityConfig:
             object.__setattr__(self, "issuer", self.issuer.strip().rstrip("/"))
         if self.resource is not None:
             object.__setattr__(self, "resource", self.resource.strip().rstrip("/"))
+        # Error messages name the variable this deployment actually sets, so
+        # they are composed from the same brand the reads are.
+        names = EnvironmentNames.from_environment()
         if self.system is IdentitySystem.AGENTPLANE:
             if not (self.issuer or "").strip():
                 raise ConfigurationError(
-                    "CONTACT_IDENTITY_OAUTH_ISSUER is required when "
-                    "CONTACT_IDENTITY_SYSTEM=agentplane"
+                    f"{names.branded('IDENTITY_OAUTH_ISSUER')} is required when "
+                    f"{names.branded('IDENTITY_SYSTEM')}=agentplane"
                 )
             if self.jwks_uri is not None and not self.jwks_uri.strip():
                 raise ConfigurationError(
-                    "CONTACT_IDENTITY_OAUTH_JWKS_URI must not be blank when set"
+                    f"{names.branded('IDENTITY_OAUTH_JWKS_URI')} must not be "
+                    "blank when set"
                 )
             if not (self.audience or "").strip():
                 raise ConfigurationError(
-                    "CONTACT_IDENTITY_OAUTH_AUDIENCE must not be blank when set"
+                    f"{names.branded('IDENTITY_OAUTH_AUDIENCE')} must not be "
+                    "blank when set"
                 )
             if not (self.resource or "").strip():
                 raise ConfigurationError(
-                    "CONTACT_IDENTITY_RESOURCE (or CONTACT_PUBLIC_URL) is required "
-                    "when CONTACT_IDENTITY_SYSTEM=agentplane"
+                    f"{names.branded('IDENTITY_RESOURCE')} (or "
+                    f"{names.branded('PUBLIC_URL')}) is required when "
+                    f"{names.branded('IDENTITY_SYSTEM')}=agentplane"
                 )
             return
         if self.issuer is not None or self.jwks_uri is not None:
             raise ConfigurationError(
-                "CONTACT_IDENTITY_OAUTH_* is only used by the agentplane identity "
-                "system; CONTACT_IDENTITY_SYSTEM=local checks its own token table "
-                "instead — one deployment selects exactly one identity system"
+                f"{names.branded('IDENTITY_OAUTH_ISSUER')} (the OAUTH_* block) "
+                "is only used by the agentplane identity system; "
+                f"{names.branded('IDENTITY_SYSTEM')}=local checks its own token "
+                "table instead — one deployment selects exactly one identity "
+                "system"
             )
         if self.resource is not None:
             raise ConfigurationError(
-                "CONTACT_IDENTITY_RESOURCE is only used by the agentplane identity "
-                "system; a local deployment's resource is derived from "
-                "CONTACT_PUBLIC_URL"
+                f"{names.branded('IDENTITY_RESOURCE')} is only used by the "
+                "agentplane identity system; a local deployment's resource is "
+                f"derived from {names.branded('PUBLIC_URL')}"
             )
 
     @property
@@ -542,27 +662,33 @@ class IdentityConfig:
     @classmethod
     def from_environment(cls) -> "IdentityConfig":
         """Read the canonical identity block, honouring the selector."""
-        _ensure_env_loaded()
+        names = EnvironmentNames.from_environment()
+        selector = names.value("IDENTITY_SYSTEM")
         system = IdentitySystem.parse(
-            os.environ.get("CONTACT_IDENTITY_SYSTEM", IdentitySystem.LOCAL.value)
+            selector if selector is not None else IdentitySystem.LOCAL.value,
+            setting=names.branded("IDENTITY_SYSTEM"),
         )
         if system is IdentitySystem.LOCAL:
-            supplied = [name for name in OAUTH_ENV_VARS if (os.environ.get(name) or "").strip()]
+            supplied = [
+                names.branded(field)
+                for field in OAUTH_FIELDS
+                if (names.value(field) or "").strip()
+            ]
             if supplied:
                 raise ConfigurationError(
-                    f"CONTACT_IDENTITY_SYSTEM=local cannot be combined with "
-                    f"{', '.join(supplied)}; one deployment selects exactly one "
-                    f"identity system"
+                    f"{names.branded('IDENTITY_SYSTEM')}=local cannot be combined "
+                    f"with {', '.join(supplied)}; one deployment selects exactly "
+                    f"one identity system"
                 )
             return cls(system=system, resource=None)
 
         # Read the server block only for the mode that needs a resource URL: a
         # standalone deployment's identity must not depend on bind settings.
         server = get_server_config()
-        issuer = (os.environ.get("CONTACT_IDENTITY_OAUTH_ISSUER") or "").strip()
-        audience = (os.environ.get("CONTACT_IDENTITY_OAUTH_AUDIENCE") or "").strip()
-        jwks_uri = (os.environ.get("CONTACT_IDENTITY_OAUTH_JWKS_URI") or "").strip()
-        resource = (os.environ.get("CONTACT_IDENTITY_RESOURCE") or "").strip()
+        issuer = (names.value("IDENTITY_OAUTH_ISSUER") or "").strip()
+        audience = (names.value("IDENTITY_OAUTH_AUDIENCE") or "").strip()
+        jwks_uri = (names.value("IDENTITY_OAUTH_JWKS_URI") or "").strip()
+        resource = (names.value("IDENTITY_RESOURCE") or "").strip()
         return cls(
             system=system,
             issuer=issuer,
