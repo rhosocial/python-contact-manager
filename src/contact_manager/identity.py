@@ -5,9 +5,10 @@ Every read of "who is calling" goes through :func:`current_user_id`.  It
 resolves, in order:
 
 1. ``_sdk_access_token()`` — the SDK's request-scoped ContextVar, populated by
-   ``AuthContextMiddleware`` on every remote HTTP request after
-   ``TokenVerifier.verify_token`` has already validated the bearer token.
-2. ``_cli_user`` — a ContextVar the CLI sets once in ``_authenticate()``,
+   ``AuthContextMiddleware`` on every remote MCP request after the credential
+   has already been verified.  The subject is the local user id (standalone) or
+   the OIDC ``sub`` (console), always as text.
+2. ``_cli_user`` — a ContextVar the CLI sets once it has verified a credential,
    because the CLI has no HTTP request and therefore no SDK authentication
    layer.
 
@@ -15,13 +16,13 @@ Both paths re-resolve on every operation; the ContextVar only carries the
 already-resolved id for the duration of one call.  It is a per-invocation
 hand-off, not session state.
 
-**The id is an opaque string in both identity modes**, which is what makes one
-column type serve both: ``agentplane`` (console) stores the token's ``sub``, a
-locally generated UUID identifies the row owner in ``local`` (standalone)
-mode.  It is never an integer, and it is never a parameter of a tool or a
-command — it only ever comes from a verified credential.
+**The id is an opaque text key in both identity modes.**  A standalone
+deployment writes the local ``users.id`` *as text*; a console deployment writes
+the token's ``sub``.  There is no projection table and no integer round trip, so
+the ownership predicate has one shape and a mode change is a deployment change
+rather than a schema change.
 
-This module deliberately imports no model, so that ``models`` may depend on it
+Nothing here imports a model or the library, so ``models`` may depend on it
 without creating a cycle.
 """
 
@@ -55,9 +56,6 @@ def _access_token_lookup() -> Callable[[], object]:
     calling it on every use means the value stays request-scoped, and a
     rebindable module global would need ``global`` to hold something that is
     set exactly once.
-
-    Cached rather than imported per call because the import sits on the hot
-    path of every query.
     """
     from mcp.server.auth.middleware.auth_context import get_access_token
 
@@ -69,7 +67,7 @@ def _sdk_access_token() -> object:
     return _access_token_lookup()()
 
 
-def set_cli_user(user_id: str, token: str) -> Token:
+def set_cli_user(user_id: str | int, token: str) -> Token:
     """Bind ``user_id`` and the presented ``token`` for the CLI process.
 
     The token is kept so that ``whoami`` can report the scopes actually granted
@@ -93,8 +91,8 @@ def current_cli_token() -> str | None:
 def current_user_id() -> str:
     """Return the current row-owner key, or raise :class:`Unauthenticated`.
 
-    ``str`` in both modes: the SDK publishes the verified ``sub`` (console) or
-    the local token's owner id (standalone), and neither is parsed back into an
+    ``str`` in both modes: the SDK publishes the verified subject (console) or
+    the local user id as text (standalone), and neither is parsed back into an
     integer.  A JSON number that happens to look like an id is still a string —
     the ownership predicate compares text with text.
     """
@@ -108,7 +106,15 @@ def current_user_id() -> str:
     if user_id is None:
         raise Unauthenticated(
             "no verified identity in this context. Pass a token with "
-            "--token / CONTACT_TOKEN, or send 'Authorization: Bearer <token>' "
-            "on a remote MCP request."
+            "--token / RHOSOCIAL_CONTACT_TOKEN, or send "
+            "'Authorization: Bearer <token>' on a remote MCP request."
         )
     return user_id
+
+
+__all__ = [
+    "current_cli_token",
+    "current_user_id",
+    "reset_cli_user",
+    "set_cli_user",
+]

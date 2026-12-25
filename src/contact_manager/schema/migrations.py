@@ -1,9 +1,9 @@
 # src/contact_manager/schema/migrations.py
 """Provisioning migration for the contact-manager schema.
 
-The statements are the named queries in :mod:`contact_manager.schema.queries`;
-this module only orders them.  The backend CLI applies it, so the deploy step
-never issues DDL from the application itself::
+The statements are :class:`contact_manager.schema.SchemaStatements` — the
+identity library's named queries followed by this service's own — and this
+module only hands them to the backend CLI::
 
     python -m rhosocial.activerecord.backend.impl.postgres named-migration \
         contact_manager.schema.migrations.CreateSchema --direction up
@@ -11,36 +11,33 @@ never issues DDL from the application itself::
 ``up`` and ``down`` are idempotent by construction: every CREATE is
 ``IF NOT EXISTS`` and every DROP is ``IF EXISTS``, which is the whole reason
 this project has no migration history table.
+
+The deployment's schema (``RHOSOCIAL_CONTACT_DB_SCHEMA``) is read here, at
+apply time, rather than compiled into a class attribute: a test that changes
+the environment between cases must get the schema it asked for, and a class
+body is evaluated once at import.
 """
 
 from __future__ import annotations
 
 from rhosocial.activerecord.backend.migration import MigrationContext, NamedMigration
-from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 
-from .queries import CREATE_STATEMENTS, DROP_STATEMENTS
+from ..config import get_schema_name
+from . import SchemaStatements
 
 
 class CreateSchema(NamedMigration):
-    """Apply every CREATE named query, in dependency order."""
+    """Apply the whole schema: identity tables, then the address book."""
 
     version = "v001_create_schema"
 
     def up(self, ctx: MigrationContext) -> None:
-        self.apply_steps(ctx, CREATE_STATEMENTS)
+        ctx.apply(SchemaStatements(ctx.dialect, self.schema_name()).create())
 
     def down(self, ctx: MigrationContext) -> None:
-        self.apply_steps(ctx, DROP_STATEMENTS)
+        ctx.apply(SchemaStatements(ctx.dialect, self.schema_name()).drop())
 
     @staticmethod
-    def apply_steps(ctx: MigrationContext, steps: tuple[str, ...]) -> None:
-        """Resolve each named query and apply it as DDL.
-
-        Resolution goes through the resolver rather than a direct import, so the
-        qualified names this migration carries are exactly the ones the CLI and
-        the tests use — a renamed function fails here instead of being applied
-        twice.
-        """
-        ctx.apply(
-            tuple(resolve_named_expression(fqn, ctx.dialect) for fqn in steps)
-        )
+    def schema_name() -> str | None:
+        """The deployment's schema, or ``None`` when it declared none."""
+        return get_schema_name() or None

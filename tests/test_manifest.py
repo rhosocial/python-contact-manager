@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from contact_manager.config import get_server_config
 from contact_manager.manifest import AgentAppManifest, AppManifest, PermissionDescriptor
-from contact_manager.models import SCOPES
+from contact_manager.scopes import SCOPES
 
 
 def _manifest() -> AppManifest:

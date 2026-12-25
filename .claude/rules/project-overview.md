@@ -6,10 +6,10 @@ An address book that exposes its functionality through:
 
 1. **MCP tools over Streamable HTTP** — for LLM tool calling via the official
    `mcp` Python SDK, authenticated with a bearer token
-2. **CLI commands** — same token, presented with `--token` / `CONTACT_TOKEN`
+2. **CLI commands** — same token, presented with `--token` / `RHOSOCIAL_CONTACT_TOKEN`
 
 Both surfaces share one scoping mechanism (`UserScopedQuery`) and one credential
-source per identity mode, so a token behaves identically on either surface.
+check per identity mode, so a token behaves identically on either surface.
 
 ## Core Concepts
 
@@ -19,35 +19,44 @@ source per identity mode, so a token behaves identically on either surface.
   is_primary)`. Several per contact. `kind` is a closed vocabulary: `mobile`,
   `phone`, `fax`, `email`, `im`, `website`, `address`, `other`. Hard-deleted,
   because a point is a child collection with no independent meaning — the same
-  argument that puts `api_token_scopes` on `ON DELETE CASCADE`.
-- **User** — account holder in a standalone deployment; `id` is a locally
-  generated UUID (text), and `is_active` is its single "is it live" flag
-- **ApiToken** — one bearer credential, invalidated by `revoked_at`; standalone
-  mode only
-- **ApiTokenScope** — one granted scope per row, composite primary key
+  argument that puts a child collection in the identity library on
+  `ON DELETE CASCADE`.
+- **User / UserInfo** — the account and its profile, owned by `rhosocial.user`:
+  `users.id` is an integer and `user_infos.status` (`active` / `disabled`) is the
+  column every verifier re-reads.
+- **PasswordAuth** — the account's scrypt credential; rotation appends a new row,
+  deactivates the old one and moves `users.session_epoch`.
+- **LocalToken** — one opaque MCP credential, stored as its SHA-256 digest and
+  invalidated by `revoked_at` or `expires_at`; standalone mode only.
 - PostgreSQL with JSONB for `tags`; `TIMESTAMPTZ` throughout; `ILIKE` for search
 - Scope vocabulary is closed: `contact.contacts:read`, `contact.contacts:write`.
   Only two, and deliberately not a third for points — a token that may edit a
   contact must be able to edit its phone numbers, and splitting that produces a
   state where a contact is editable but its details are not. The `contact.`
-  prefix is the manifest's `app_id` (`contact_manager/manifest.py`), so the
+  prefix is the manifest's `app_id` (`contact_manager/scopes.py`), so the
   namespace the console grants is the one the tools are gated by.
 
 ## Identity
 
-Every operation resolves a token to exactly one row-owner key before touching
+Every operation resolves a credential to exactly one row-owner key before touching
 data. The key is **text** in both deployment modes — the caller's opaque
 identity, never an integer and never a parameter:
 
 | Mode | Credential | Verifier | Row owner |
 |---|---|---|---|
-| `local` (standalone) | opaque token in `cm_api_tokens` | `ApiTokenCredentialSource` → `User.resolve_token` | the account's UUID |
+| `local` (standalone) | opaque token in `local_tokens` | `rhosocial.user`'s `AsyncLocalTokenVerifier` | the local `users.id`, as text |
 | `agentplane` (console) | Keycloak JWT | `AsyncJwksCache` + `JwtTokenVerifier` (asymmetric only, `aud` exact, no request-path round trip) | the token's `sub` |
+
+A standalone deployment also serves a **browser sign-in**: the library's
+`LocalLoginSurface` is mounted on this process's own origin, with a host-only
+signed session cookie. That cookie is a *page* credential, not a bearer token;
+the two share only the account they resolve to.
 
 | Transport | Token arrives as |
 |---|---|
 | Streamable HTTP | `Authorization: Bearer <token>` header |
-| CLI (standalone only) | `--token`, `CONTACT_TOKEN`, or `CONTACT_TOKEN_FILE` |
+| CLI (standalone only) | `--token`, `RHOSOCIAL_CONTACT_TOKEN`, or `RHOSOCIAL_CONTACT_TOKEN_FILE` |
+| Browser pages (standalone only) | the signed session cookie, verified by `AsyncLocalSessionVerifier` |
 
 The SDK's `AuthContextMiddleware` validates the header and publishes the result
 on a request-scoped ContextVar; the CLI binds the same value explicitly. Both
@@ -60,17 +69,18 @@ In `local` mode there is no authorization server, so PRM answers 404.
 
 ## Deployment Topology
 
-contact-manager and schedule-manager are **independent services** that may point
-at the same database and the same schema. Every table carries the `cm_` prefix
-(`src/contact_manager/tables.py`), so their `users` and `api_tokens` tables are
-disjoint. Consequences to keep in mind:
+contact-manager and schedule-manager are **independent services**, each with its
+own schema (`RHOSOCIAL_CONTACT_DB_SCHEMA`, default `cm`). This service's own
+tables carry the historical `cm_` prefix (`src/contact_manager/tables.py`); the
+identity tables are the library's, under their own names, inside the same schema.
+Consequences to keep in mind:
 
-- An account in one service is invisible to the other. Two accounts are opened,
-  with two tokens.
-- A token issued by one service is rejected by the other, because
-  `User.resolve_token` only reads `cm_api_tokens`.
-- Nothing in either service may JOIN or subquery into the other's tables. The
-  user filter is a property of *this* service's tables; it says nothing about
+- **Within one deployment**, the account store is shared by whatever else points
+  at that schema; across schemas, accounts are invisible to each other.
+- A token issued for one deployment is rejected by another unless both share the
+  same `local_tokens` rows and schema.
+- Nothing in either service may JOIN or subquery into another schema's tables.
+  The user filter is a property of *this* service's tables; it says nothing about
   rows another service owns.
 
 ## Dependencies
@@ -79,5 +89,8 @@ disjoint. Consequences to keep in mind:
 - `rhosocial-activerecord-postgres` — PostgreSQL backend (psycopg3)
 - `rhosocial-agentplane[mcp]` — identity kernel (JWKS verifier) and MCP assembly
   (`auth_settings` / `build_mcp_app` / `ScopeEnforcement` / PRM)
+- `rhosocial-user[web]` — account store, password credentials, opaque local
+  tokens and the mountable sign-in surface
+- `rhosocial-webui` — the shared design system the sign-in page's styles come from
 - `mcp[cli]` — Official MCP Python SDK v2
 - `pypinyin` — pinyin transliteration, computed in Python and stored

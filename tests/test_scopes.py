@@ -337,10 +337,10 @@ async def test_the_sdk_verifier_consumes_the_gates_resolution():
         take_verified,
     )
 
-    import contact_manager.credentials as credentials
+    from contact_manager.credentials import ScopedVerifier
 
     source = _FixedSource({})
-    verifier = credentials.CredentialSources.sdk_verifier(source)
+    verifier = ScopedVerifier(source)
 
     assert take_verified("cm_a") is None
     record = AccessToken(
@@ -386,14 +386,14 @@ async def test_console_mode_promises_the_shared_issuer_and_full_vocabulary():
     the key location, and the vocabulary the gate enforces."""
     from rhosocial.agentplane.security import AsyncJwksCache
 
-    from contact_manager.credentials import CredentialSources
+    from contact_manager.credentials import ConsoleCredentials
 
     async def _unreachable(_uri: str):
         raise AssertionError("discovery must not fetch the JWKS")
 
     endpoint = CONSOLE.jwks_endpoint()
     cache = AsyncJwksCache(endpoint, fetch=_unreachable)
-    source = CredentialSources.with_cache(CONSOLE, cache)
+    source = ConsoleCredentials.over(CONSOLE, cache)
     capture = await _get(PRM_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER, source=source).app())
 
     assert capture.status == 200

@@ -8,7 +8,7 @@ do nothing at all here.  Each fails for its own reason, and both fail silently.
 
 **1. The logger names are not under `rhosocial`.**  The per-model loggers are
 named after the model class, so the output reads `[user:107]` and
-`[ApiToken:203]`, not `rhosocial.activerecord...`.  `rhosocial` covers the
+`[Contact:203]`, not `rhosocial.activerecord...`.  `rhosocial` covers the
 framework's own loggers and almost none of the noise.
 
 **2. A filter on a `Logger` never sees propagated records.**  A `Filter` added to

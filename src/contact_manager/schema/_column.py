@@ -7,6 +7,12 @@ to the dialect that will render them and assembles the constraint clauses.
 
 DDL is kept out of ``models/`` on purpose.  Models own the Python side; the
 named queries in :mod:`contact_manager.schema.queries` own the SQL side.
+
+Every builder takes an optional ``schema``: naming one qualifies the table
+reference *and* every table a foreign key points at, so the rendered statement
+does not depend on the connection's ``search_path``.  ``None`` keeps the
+previous, unqualified output — the shape a single-schema development database
+and the dialect-only tests use.
 """
 
 from __future__ import annotations
@@ -47,18 +53,19 @@ class ColumnClauses:
         default: Any | None = None,
         references: Optional[tuple[str, str]] = None,
         on_delete: Optional[ReferentialAction] = None,
+        schema: Optional[str] = None,
     ) -> ColumnDefinition:
         """Build one ``ColumnDefinition``.
 
-        ``references`` is ``(table, column)``; combined with ``on_delete`` it
-        emits a column-level ``FOREIGN KEY``.
+        ``references`` is ``(table, column)``; combined with ``schema`` and
+        ``on_delete`` it emits a column-level ``FOREIGN KEY`` that names the
+        referenced table in the same schema as the referencing one.
 
         The constraints are emitted *anonymous*, so PostgreSQL names them after
         the table and column and they stay unique across a database that hosts
-        another service's tables.  Nothing here may rely on a constraint name; a
-        name that has to be unique belongs in ``table_constraints`` with a name
-        derived from the table, as ``queries.create_token_scopes_table`` does
-        for its composite primary key.
+        another service's tables.  Nothing here may rely on a constraint name;
+        a name that has to be unique belongs in ``table_constraints`` with a
+        name derived from the table.
         """
         constraints: list[ColumnConstraint] = []
         if primary_key:
@@ -84,7 +91,7 @@ class ColumnClauses:
                     dialect,
                     branch=ColumnForeignKeyConstraint(
                         dialect,
-                        (Table(dialect, table), [target]),
+                        (ColumnClauses.table(table, dialect, schema), [target]),
                         on_delete=on_delete,
                     ),
                 )
@@ -97,9 +104,11 @@ class ColumnClauses:
         )
 
     @staticmethod
-    def table(name: str, dialect: "SQLDialectBase") -> Table:
+    def table(
+        name: str, dialect: "SQLDialectBase", schema: Optional[str] = None
+    ) -> Table:
         """The ``Table`` object a statement or a reference points at."""
-        return Table(dialect, name)
+        return Table(dialect, name, schema_name=schema)
 
 
 class StatementClauses:
@@ -113,13 +122,16 @@ class StatementClauses:
         columns: list[str],
         *,
         unique: bool = False,
+        schema: Optional[str] = None,
     ) -> CreateIndexStatement:
         """Build a standalone ``CREATE INDEX IF NOT EXISTS``.
 
         Index names are schema-global in PostgreSQL, which is why every one of
         them carries the ``cm_`` prefix: another service sharing this database
         would otherwise collide on creation and take the whole provisioning
-        migration down.
+        migration down.  ``schema`` qualifies the *table*; the index name itself
+        is an unqualified identifier, because that is how PostgreSQL names
+        indexes (``CREATE INDEX name ON schema.table``).
 
         Indexes are not inlined in ``CREATE TABLE``: PostgreSQL's planner
         suggests the split layout, and the statement refuses an inline index on
@@ -128,7 +140,7 @@ class StatementClauses:
         return CreateIndexStatement(
             dialect,
             index=Index(dialect, index_name),
-            table=Table(dialect, table_name),
+            table=ColumnClauses.table(table_name, dialect, schema),
             columns=columns,
             unique=unique,
             if_not_exists=True,
@@ -136,7 +148,11 @@ class StatementClauses:
 
     @staticmethod
     def drop_table(
-        dialect: "SQLDialectBase", table_name: str
+        dialect: "SQLDialectBase", table_name: str, schema: Optional[str] = None
     ) -> DropTableStatement:
         """Build ``DROP TABLE IF EXISTS``."""
-        return DropTableStatement(dialect, Table(dialect, table_name), if_exists=True)
+        return DropTableStatement(
+            dialect,
+            ColumnClauses.table(table_name, dialect, schema),
+            if_exists=True,
+        )

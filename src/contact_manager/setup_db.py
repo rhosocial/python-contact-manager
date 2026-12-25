@@ -79,7 +79,11 @@ def main() -> None:
                 "no local account table on the request path."
             )
         else:
-            print("Next: contact-manager user open --username <name>   (prints a token once)")
+            print(
+                "Next: contact-manager user create --username <name> --password <secret>\n"
+                "      contact-manager token issue --user <id> --scope "
+                "contact.contacts:read,contact.contacts:write   (prints a token once)"
+            )
     except subprocess.CalledProcessError as exc:
         print(
             f"contact-manager-setup-db failed: the backend CLI exited {exc.returncode}",

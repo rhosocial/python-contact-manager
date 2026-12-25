@@ -23,6 +23,12 @@ dependencies = [
     "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
     "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
     "rhosocial-agentplane[mcp]>=1.0.0.dev1",
+    # The identity library owns users, profiles, password credentials and the
+    # local token table; this service provisions them through its named queries
+    # and verifies credentials through its verifiers.  `[web]` brings the
+    # mountable sign-in surface and the shared design system's files.
+    "rhosocial-user[web]>=1.0.0.dev1",
+    "rhosocial-webui>=1.0.0.dev1",
     "uvicorn>=0.30",
 ]
 
@@ -31,6 +37,9 @@ test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
+    # The offline identity tests use the core's built-in SQLite backend,
+    # which needs its async driver.
+    "aiosqlite>=0.20",
 ]
 dev = [
     "black",
@@ -47,5 +56,12 @@ contact-manager-mcp = "contact_manager.mcp_server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+contact_manager = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# One event loop per test function: the identity fixtures open an in-memory
+# SQLite connection and drive an ASGI lifespan, and both must be torn down with
+# the test that started them rather than outliving it.
+asyncio_default_fixture_loop_scope = "function"

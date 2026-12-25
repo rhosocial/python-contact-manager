@@ -87,9 +87,9 @@ filter.
 
 ## Forbidden Query Paths
 
-Do not read `cm_contacts`, `cm_contact_points`, `cm_users`, `cm_api_tokens` or
-`cm_api_token_scopes` through `CTEQuery`, `SetOperationQuery` or
-`backend.execute`. They bypass `Model.query()` and are the only route that can
+Do not read `cm_contacts`, `cm_contact_points`, or the identity tables
+(`users`, `user_infos`, `password_auths`, `local_tokens`) through `CTEQuery`,
+`SetOperationQuery` or `backend.execute`. They bypass `Model.query()` and are the only route that can
 miss the user filter. Raw SQL does not appear in application code at all: the
 schema is assembled in `schema/`, and no query is written by hand anywhere in
 `src/`.
@@ -122,8 +122,8 @@ There is **no** `in_list` and **no** `is_` on a column — `query/range.py`'s
 `in_list` belongs to range queries, and `in_list` / `is_` raise `AttributeError`.
 
 To aggregate a child collection into its parent as extra data, use a
-`DerivedField` with a correlated subquery and `array_agg` — the way `ApiToken`
-presents `scope_list`. A subquery's FROM is closed, so isolation there is a
+`DerivedField` with a correlated subquery and `array_agg` — the way `Contact`
+presents `point_list`. A subquery's FROM is closed, so isolation there is a
 property of the SQL shape rather than something to remember.
 
 Two things about that pattern, both found by running it:
@@ -283,17 +283,17 @@ in-place `ALTER`.
 Indexes are standalone `CreateIndexStatement`s: PostgreSQL's planner suggests the
 split layout, and an inline index is refused on it.
 
-`ON DELETE` follows the nature of the relationship, not a single rule:
-`cm_api_tokens.user_id` points at `cm_users` with `RESTRICT` (a credential carries
-its own life, and deleting the account must not silently destroy it);
-`cm_contact_points.contact_id` and `cm_api_token_scopes.api_token_id` use
-`CASCADE` (a child collection with no independent meaning).
+`ON DELETE` follows the nature of the relationship, not a single rule.  In the
+identity library (`rhosocial.user`), the profile row, the password credentials and
+the local tokens point at `users` with `CASCADE` — an account's children have no
+independent meaning once the account is gone.  `cm_contact_points.contact_id` uses
+`CASCADE` for the same reason (a child collection).
 
 **`cm_contacts.user_id` and `cm_contact_points.user_id` carry no foreign key.**
 They hold the row owner, an opaque text key (the token's `sub` in console mode,
-a local UUID in standalone mode). A `REFERENCES cm_users(id)` would force a
-console deployment to keep a local account row for every Keycloak subject just
-to satisfy the constraint — a projection table in disguise. Ownership is
+the local `users.id` as text in standalone mode). A `REFERENCES users(id)` would
+force a console deployment to keep a local account row for every Keycloak subject
+just to satisfy the constraint — a projection table in disguise. Ownership is
 enforced by `UserScopedQuery` (reads) and `UserOwnedMixin` (writes), not by the
 database.
 
@@ -336,29 +336,32 @@ and opens its own connection. Configuring several models therefore yields
 several connections, and a transaction opened through one model does not cover
 statements issued through another.
 
-Always go through `db.create_pool()` and `db.connection()`:
+Always go through `db.create_pool()` and one of its two scopes:
 
 ```python
-pool = await create_pool()
+# A server request: the pool's per-task ContextVar, safe under concurrency.
+async with request_scope(pool) as backend:
+    ...
+
+# A one-shot CLI process or a test: also binds Model.__backend__.
 async with connection(pool) as backend:
     ...
 ```
 
 The Postgres backend keeps a single connection and its transaction state is
 instance-level, so a nested `backend.transaction()` would commit the enclosing
-unit's work early. `models/user.py` works around this with a `transaction()`
-helper that joins an already-open transaction instead of starting a new one —
-use that helper for any multi-statement model operation. A soft-deleted
+unit's work early. `db.transaction()` joins an already-open transaction instead
+of starting a new one — use it for any multi-statement model operation. A soft-deleted
 `Contact` plus a delete on its points is exactly such an operation.
 
 ## Detecting unique-constraint violations
 
 `schema/_column.py` builds `UNIQUE` columns without a name, so PostgreSQL
-generates names like `cm_users_username_key`. Match on the table name, not on a
+generates names like `user_infos_username_key`. Match on the table name, not on a
 remembered constraint name:
 
 ```python
-if "cm_users" in str(exc) and "unique" in str(exc).lower():
+if "user_infos" in str(exc) and "unique" in str(exc).lower():
 ```
 
 `schedule-manager` still carries a dead clause here (`"uq_users_username" in
@@ -372,7 +375,7 @@ one. Do not copy that line.
 - `TIMESTAMPTZ` for timezone-aware timestamps
 - `ILIKE` for case-insensitive and pinyin search
 - `SERIAL` for the surrogate primary keys (`cm_contacts`, `cm_contact_points`,
-  `cm_api_tokens`; sequences are named after the prefixed table, so they are
-  namespaced too)
-- `TEXT` for the row owner (`user_id`) and for `cm_users.id` — an opaque key in
-  both identity modes, generated by the application rather than by a sequence
+  and the identity library's `users` / `password_auths` / `local_tokens`;
+  sequences are named after the table, so they are namespaced by the schema too)
+- `TEXT` for the row owner (`user_id`) — an opaque key in both identity modes,
+  written by the application rather than generated by a sequence

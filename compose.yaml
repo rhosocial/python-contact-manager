@@ -1,7 +1,8 @@
 # Local/container deployment: PostgreSQL, a one-shot schema job, and the server.
 #
 #   docker compose up -d --build
-#   docker compose run --rm app contact-manager user open --username alice
+#   docker compose run --rm app contact-manager user create --username alice --password <secret>
+#   docker compose run --rm app contact-manager token issue --user <id> --scope contact.contacts:read,contact.contacts:write
 #
 # The `migrate` service exists because provisioning is a deploy step: replicas
 # boot at the same time, and every one of them issuing CREATE TABLE IF NOT EXISTS
@@ -10,10 +11,12 @@
 #
 # This file provisions its own `postgres` service, which is the right default for
 # local development.  In production contact-manager shares a database with
-# schedule-manager — the `cm_` prefix is what keeps the two sets of tables apart —
-# so drop the `postgres` service and point RHOSOCIAL_CONTACT_DB_HOST at that instance.
-# `contact-manager-setup-db` only ever creates or drops `cm_`-prefixed tables
-# (see tables.py), so running both services against one database is safe.
+# schedule-manager — each application owns a schema, and this one's tables are
+# qualified with it — so drop the `postgres` service and point
+# RHOSOCIAL_CONTACT_DB_HOST at that instance.
+# `contact-manager-setup-db` only ever creates or drops tables in
+# RHOSOCIAL_CONTACT_DB_SCHEMA (see schema/__init__.py), so running both services
+# against one database is safe.
 
 x-db-env: &db-env
   RHOSOCIAL_CONTACT_DB_HOST: ${RHOSOCIAL_CONTACT_DB_HOST:-postgres}
@@ -21,6 +24,7 @@ x-db-env: &db-env
   RHOSOCIAL_CONTACT_DB_NAME: ${RHOSOCIAL_CONTACT_DB_NAME:-contact_manager_db}
   RHOSOCIAL_CONTACT_DB_USER: ${RHOSOCIAL_CONTACT_DB_USER:-postgres}
   RHOSOCIAL_CONTACT_DB_PASSWORD: ${RHOSOCIAL_CONTACT_DB_PASSWORD:?set RHOSOCIAL_CONTACT_DB_PASSWORD in .env}
+  RHOSOCIAL_CONTACT_DB_SCHEMA: ${RHOSOCIAL_CONTACT_DB_SCHEMA:-cm}
 
 x-app: &app
   image: contact-manager:local
@@ -30,9 +34,14 @@ x-app: &app
     <<: *db-env
     RHOSOCIAL_CONTACT_BIND_HOST: 0.0.0.0
     RHOSOCIAL_CONTACT_BIND_PORT: "8000"
-    # Identity system: `local` issues and checks its own tokens; `agentplane`
-    # verifies JWTs from the shared authorization server against its JWKS.
-    # A console deployment sets SYSTEM=agentplane and the OAUTH_* block.
+    # Identity system: `local` owns the accounts and signs people in on this
+    # origin; `agentplane` verifies JWTs from the shared authorization server
+    # against its JWKS.  A console deployment sets SYSTEM=agentplane and the
+    # OAUTH_* block.
+    #
+    # `local` needs the session secret that signs the host-only cookie; a
+    # deployment without it refuses to serve a sign-in.
+    RHOSOCIAL_CONTACT_WEB_SESSION_SECRET: ${RHOSOCIAL_CONTACT_WEB_SESSION_SECRET:-}
     RHOSOCIAL_CONTACT_IDENTITY_SYSTEM: ${RHOSOCIAL_CONTACT_IDENTITY_SYSTEM:-local}
     RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER: ${RHOSOCIAL_CONTACT_IDENTITY_OAUTH_ISSUER:-}
     RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE: ${RHOSOCIAL_CONTACT_IDENTITY_OAUTH_AUDIENCE:-}

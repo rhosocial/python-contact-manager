@@ -1,4 +1,4 @@
-# src/contact_manager/vcard/service.py
+﻿# src/contact_manager/vcard/service.py
 """vCard import and export as address-book operations.
 
 This is the business core shared by the MCP tools and the CLI commands: both
@@ -15,7 +15,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, ValidationError
 
-from ..models import Contact, ContactPoint, transaction
+from ..db import transaction
+from ..models import Contact, ContactPoint
 from .card import VCard
 from .errors import VCardError
 from .mapping import ContactVCardMapper

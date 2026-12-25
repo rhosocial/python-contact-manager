@@ -1,17 +1,18 @@
-"""MCP server exposing address book tools over Streamable HTTP.
+﻿"""MCP server exposing address book tools over Streamable HTTP.
 
 Identity arrives as a bearer token in the ``Authorization`` header.  Two
 identity systems are possible, selected by the deployment and never by a
 request:
 
-* ``agentplane`` (console) — agentplane's security kernel verifies a Keycloak
+* ``agentplane`` (console) 鈥?agentplane's security kernel verifies a Keycloak
   JWT locally against a cached JWKS; the row owner is the token's ``sub``.
-* ``local`` (standalone) — the token is opaque and resolves against
-  ``cm_api_tokens``; the row owner is that account's UUID.
+* ``local`` (standalone) 鈥?the token is opaque and resolves against
+  ``local_tokens`` (``rhosocial.user``'s table); the row owner is that local
+  user's id, written as text.
 
 Either way the SDK publishes the verified subject on a request-scoped ContextVar
 before any tool runs, so tools never see a token and never take an identity
-argument — ``Contact``'s query class reads the verified subject through
+argument 鈥?``Contact``'s query class reads the verified subject through
 :func:`contact_manager.identity.current_user_id`.
 
 The HTTP surface is assembled by agentplane's ``build_mcp_app``: the RFC 9728
@@ -19,9 +20,15 @@ protected-resource document, the per-tool 403 with its ``scope=`` challenge,
 and the request-body cap all come from that one assembly, so this service
 cannot drift from the rest of the family on any of them.
 
-No MCP tool may enumerate across users.  ``User`` and ``ApiToken`` are not
-user-scoped models (management code needs cross-user reads), so exposing them
-as tools would be a full user dump.
+A ``local`` deployment adds one thing above the assembly: the library's
+standalone sign-in surface, mounted on this process's own origin so a human can
+obtain a session cookie 鈥?and, through the CLI's management commands, a local
+token for MCP clients.  A ``console`` deployment builds no local identity at all.
+
+No MCP tool may enumerate across users.  ``Contact.unscoped()`` and
+``ContactPoint.unscoped()`` exist for management code only; exposing them as
+tools would be an address-book dump, and the identity tables are the library's
+and are never reachable from a tool.
 """
 
 from __future__ import annotations
@@ -53,13 +60,15 @@ from .config import (
     get_identity_config,
     get_server_config,
     get_uvicorn_log_level,
+    get_web_config,
     get_worker_count,
 )
-from .credentials import CredentialSources
-from .db import close_pool, connection, create_pool
+from .credentials import ConsoleCredentials, ScopedVerifier
+from .db import close_pool, create_pool, request_scope
 from .identity import current_user_id
 from .manifest import AgentAppManifest
-from .models import SCOPES, Contact, ContactPoint, User
+from .models import AsyncUserInfo, Contact, ContactPoint
+from .scopes import SCOPES
 from .vcard import VCardError, VCardService
 
 MANIFEST_PATH = AgentAppManifest.PATH
@@ -68,7 +77,7 @@ READY_PATH = "/readyz"
 #: ``HEALTH_PATH`` comes from the agentplane assembly rather than being copied
 #: here: it is the path the framework answers, and a second literal would be a
 #: second thing to keep in step.  This service treats it as an alias of
-#: :data:`READY_PATH` — existing deployments and clients already probe it, and
+#: :data:`READY_PATH` 鈥?existing deployments and clients already probe it, and
 #: it asks the same question (can this instance serve?).
 
 log = logging.getLogger(__name__)
@@ -99,7 +108,7 @@ STATE = _ProcessState()
 
 
 @asynccontextmanager
-async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
+async def process_lifespan(server: MCPServer) -> AsyncIterator[dict]:
     configure_logging()
     STATE.pool = await create_pool()
     try:
@@ -117,8 +126,8 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
 class _ServiceEndpoints:
     """The unauthenticated GETs this service answers itself.
 
-    Everything else — the RFC 9728 protected-resource document, the per-tool
-    403 and the request-body cap — is served by the agentplane assembly built
+    Everything else 鈥?the RFC 9728 protected-resource document, the per-tool
+    403 and the request-body cap 鈥?is served by the agentplane assembly built
     in :meth:`_Assembly.app`, so there is exactly one implementation of each
     and it is the one the rest of the family runs.
 
@@ -126,11 +135,11 @@ class _ServiceEndpoints:
 
     * the ``AppManifest`` the management plane reads
       (``/.well-known/agent-app.json``);
-    * ``/livez`` — zero I/O, because a liveness failure means "restart me" and
+    * ``/livez`` 鈥?zero I/O, because a liveness failure means "restart me" and
       must not be caused by something a restart cannot fix;
-    * ``/readyz`` — one database round trip, because a process that is running
+    * ``/readyz`` 鈥?one database round trip, because a process that is running
       but cannot answer a single tool call must be taken out of rotation;
-    * ``/healthz`` — an alias of ``/readyz``: existing deployments and clients
+    * ``/healthz`` 鈥?an alias of ``/readyz``: existing deployments and clients
       already probe it, and it asks the same question.
 
     It sits outside the assembly so these answers cannot be acquired by a
@@ -175,7 +184,7 @@ class _ServiceEndpoints:
         pool, the database is probed with ``ping`` (``SELECT 1``).
 
         The probe borrows from the same pool the tool calls use, so a saturated
-        pool delays it — there is no reserved spare connection, because an idle
+        pool delays it 鈥?there is no reserved spare connection, because an idle
         one is exactly what ``CONTACT_POOL_MAX`` exists to bound.  Any
         exception is swallowed: a probe that raised would surface as a 500 from
         uvicorn rather than the 503 a load balancer needs to see.
@@ -184,7 +193,7 @@ class _ServiceEndpoints:
         pool = STATE.pool
         if pool is not None:
             try:
-                async with connection(pool) as backend:
+                async with request_scope(pool) as backend:
                     healthy = bool(await backend.ping())
             except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
                 log.warning("readiness check failed: %s", exc)
@@ -223,30 +232,42 @@ class _PooledConnectionMiddleware(ServerMiddleware):
     A public server handles requests concurrently, so the connection has to be
     scoped to the request rather than to the process: one process-wide
     connection would interleave concurrent tool calls and their transactions.
-    Inside this, every model resolves to the same backend for that request.
+    :func:`contact_manager.db.request_scope` uses the pool's per-task
+    ContextVar, so two requests cannot overwrite each other's binding.
     """
 
     async def __call__(self, ctx, call_next):
         if STATE.pool is None:
             return await call_next(ctx)
-        async with connection(STATE.pool):
+        async with request_scope(STATE.pool):
             return await call_next(ctx)
 
 
 class _Assembly:
     """Everything the process builds once, for the identity mode it selected.
 
-    One object rather than four module-level names, because these pieces have to
-    agree with each other and there must be exactly one of each: two credential
+    One object rather than several module-level names, because these pieces have
+    to agree with each other and there must be exactly one of each: two credential
     sources would mean two JWKS fetch schedules for one set of keys, and a server
     built with a different verifier than the scope gate would verify the same
     token twice.
 
     Nothing here touches the network or the database: the JWKS cache fetches on
     the first request that needs a key, and the pool is created by the lifespan.
+    The local branch builds the account-state source and the token verifier but
+    not the login surface 鈥?that one needs the session secret, which belongs to
+    the application, not to the transport.
     """
 
-    __slots__ = ("identity", "server_config", "resource", "source", "verifier", "server")
+    __slots__ = (
+        "identity",
+        "server_config",
+        "resource",
+        "source",
+        "standalone",
+        "verifier",
+        "server",
+    )
 
     def __init__(
         self,
@@ -254,23 +275,25 @@ class _Assembly:
         server_config: ServerConfig | None = None,
         *,
         source: Any = None,
+        lifespan: Any = None,
     ) -> None:
         self.identity = identity or get_identity_config()
         self.server_config = server_config or get_server_config()
         #: RFC 8707 identifier of the MCP endpoint: what a client dials and what
         #: the authorization server binds the token's ``aud`` to.
         self.resource = self.identity.resource_url(self.server_config.public_url)
-        self.source = source or CredentialSources.from_identity(self.identity)
-        self.verifier = CredentialSources.sdk_verifier(
-            self.source,
-            # The SDK verifies from its own authentication layer, outside the
-            # request middleware, so a database-backed source needs the pool and
-            # a way into a connection scope.  Injected rather than imported:
-            # this module imports `credentials`, so importing back would be a
-            # cycle.
-            pool=lambda: STATE.pool,
-            connection=connection,
-        )
+        self.standalone: Any = None
+        if not self.identity.is_console:
+            # Imported here, never at module scope: a console deployment must
+            # not even construct a local account source.
+            from .standalone import StandaloneIdentity
+
+            self.standalone = StandaloneIdentity(
+                resource=self.resource,
+                pool=lambda: STATE.pool,
+                connection=request_scope,
+            )
+        self.source, self.verifier = self._credential_source(source)
         self.server = MCPServer(
             "contact-manager",
             instructions=(
@@ -285,17 +308,37 @@ class _Assembly:
                 "Every tool sees only the caller's own contacts; call whoami to see "
                 "who you are acting for."
             ),
-            lifespan=lifespan,
+            lifespan=lifespan or process_lifespan,
             middleware=[_PooledConnectionMiddleware()],
             # The one verifier: agentplane's JwtTokenVerifier in console mode,
-            # the local token-table adapter in standalone mode.  Both come from
-            # the same source object the scope gate above the SDK resolves
+            # the library's local-token verifier in standalone mode.  Both come
+            # from the same object the scope gate above the SDK resolves
             # through, so a request verifies once.
             token_verifier=self.verifier,
             auth=auth_settings(
                 self.identity.issuer_url(self.server_config.public_url),
                 self.resource,
             ),
+        )
+
+    def _credential_source(self, injected: Any) -> tuple[Any, Any]:
+        """The credential source and the object the SDK is handed.
+
+        A source the deployment built is used as-is when it already speaks the
+        SDK's dialect (the console JWT verifier), and wrapped in
+        :class:`ScopedVerifier` otherwise.  An injected source 鈥?a test's fixed
+        answers 鈥?is wrapped too, whatever the mode, so it gets agentplane's
+        memoised projection instead of a second implementation.
+        """
+        if injected is not None:
+            return injected, ScopedVerifier(injected)
+        if self.identity.is_console:
+            verifier = ConsoleCredentials.build(self.identity)
+            return verifier, verifier
+        return self.standalone.tokens, ScopedVerifier(
+            self.standalone.tokens,
+            pool=lambda: STATE.pool,
+            connection=request_scope,
         )
 
     def service_config(self) -> ServiceConfig:
@@ -326,24 +369,34 @@ class _Assembly:
         )
 
     def app(self) -> Any:
-        """The ASGI application: this service's endpoints over the assembly."""
-        return _ServiceEndpoints(
-            build_mcp_app(
-                self.server,
-                config=self.service_config(),
-                # The same source object the server verifies with: the scope
-                # gate resolves the credential first, and the SDK then answers
-                # from the request-scope memo instead of verifying twice.
-                verifier=self.verifier,
-                mcp_path=MCP_PATH,
-                # This service keeps no per-user projection row: identity is the
-                # token's subject, so there is nothing to resolve or create.
-                resolve_projection=False,
-                transport_security=self.transport_security(),
-            ),
-            self.server_config,
-            self.identity,
+        """The ASGI application: this service's endpoints over the assembly.
+
+        A console deployment serves the assembly directly: there is no local
+        account to sign in to, and its callers authenticate at the shared
+        issuer.  A standalone deployment wraps it in its own origin's web app 鈥?
+        the shipped login surface, a session view and a service card 鈥?and
+        delegates everything else, including ``/mcp`` and the well-known paths,
+        to the same assembly.
+        """
+        mcp_app = build_mcp_app(
+            self.server,
+            config=self.service_config(),
+            # The same source object the server verifies with: the scope
+            # gate resolves the credential first, and the SDK then answers
+            # from the request-scope memo instead of verifying twice.
+            verifier=self.verifier,
+            mcp_path=MCP_PATH,
+            # This service keeps no per-user projection row: identity is the
+            # credential's subject, so there is nothing to resolve or create.
+            resolve_projection=False,
+            transport_security=self.transport_security(),
         )
+        app = mcp_app
+        if self.standalone is not None:
+            app = self.standalone.app(
+                mcp_app, web=get_web_config(), resource=self.resource
+            )
+        return _ServiceEndpoints(app, self.server_config, self.identity)
 
 
 ASSEMBLY = _Assembly()
@@ -358,13 +411,13 @@ def _parse_date(raw: str) -> date:
     """Parse an ISO 8601 date, raising ``ValueError`` on anything else.
 
     A tool raising is how the SDK reports bad input to the model, which is the
-    right place for it — the alternative is returning ``{"error": ...}``, which
+    right place for it 鈥?the alternative is returning ``{"error": ...}``, which
     reads like a missing row rather than a malformed argument.
     """
     return date.fromisoformat(raw.strip())
 
 
-# ── Serialisation ────────────────────────────────────────────────────────────
+# 鈹€鈹€ Serialisation 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 def _point_to_dict(p: ContactPoint) -> dict:
@@ -423,7 +476,7 @@ async def _resolve_contact(contact_id: int) -> tuple[Optional[Contact], Optional
 
     Every path that takes a contact id goes through here.  ``Contact.find_one``
     is user-scoped, so another user's id reads as not-found rather than
-    forbidden — no probing for which ids exist.
+    forbidden 鈥?no probing for which ids exist.
     """
     contact = await Contact.find_one(contact_id)
     if contact is None:
@@ -439,7 +492,7 @@ async def _resolve_point(point_id: int) -> tuple[Optional[ContactPoint], Optiona
     return point, None
 
 
-# ── Tools ────────────────────────────────────────────────────────────────────
+# 鈹€鈹€ Tools 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 @mcp.tool()
@@ -451,17 +504,27 @@ async def whoami() -> dict:
     operating on the right account.
 
     ``user_id`` is the row-owner key the session writes with: the token's
-    ``sub`` in a console deployment, a local account id in a standalone one.
-    The username is reported only by a deployment that owns a local directory;
-    a console deployment has no user table of its own and answers ``None``
-    rather than reading one it does not maintain.
+    ``sub`` in a console deployment, a local user id written as text in a
+    standalone one.  The username is reported only by a deployment that owns a
+    local directory (``rhosocial.user``'s ``user_infos``); a console deployment
+    has no local profile row of its own and answers ``None`` rather than reading
+    one it does not maintain.
     """
     token = get_access_token()
     user_id = current_user_id()
     username = None
     if not ASSEMBLY.identity.is_console:
-        user = await User.find_one(user_id)
-        username = user.username if user is not None else None
+        try:
+            local_id = int(user_id)
+        except (TypeError, ValueError):
+            local_id = None
+        if local_id is not None:
+            rows = (
+                await AsyncUserInfo.query()
+                .where(AsyncUserInfo.c.user_id == local_id)
+                .all()
+            )
+            username = rows[0].username if rows else None
     return {
         "user_id": user_id,
         "username": username,
@@ -570,7 +633,7 @@ async def search_contacts(
     """Search the authenticated user's contacts by keyword.
 
     Matches the name as written, its pinyin (so "zhangsan" and "zs" both find
-    张三), the pinyin initials, the company, the note, and every contact point
+    寮犱笁), the pinyin initials, the company, the note, and every contact point
     value -- so a phone number or an email address is a valid search term.
 
     Results are ordered by name. Paginated: the response reports whether more
@@ -660,7 +723,7 @@ async def create_contact(
     ):
         if value:
             # contact_id comes from the contact we just resolved, never from the
-            # caller — there is no caller-supplied id on this path at all.
+            # caller 鈥?there is no caller-supplied id on this path at all.
             point = ContactPoint(contact_id=contact.id, kind=kind, value=value)
             await point.save()
             added.append(_point_to_dict(point))
@@ -901,7 +964,7 @@ async def export_vcard(contact_id: int) -> dict:
     return result.model_dump(mode="json")
 
 
-# ── Server entry point ───────────────────────────────────────────────────────
+# 鈹€鈹€ Server entry point 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 def build_asgi_app(assembly: _Assembly | None = None):

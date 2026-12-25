@@ -11,101 +11,91 @@ from __future__ import annotations
 
 import pytest
 
-from contact_manager.errors import Unauthenticated, UsernameTaken
 from contact_manager.models import (
     POINT_KINDS,
-    ApiToken,
+    SCOPES,
+    AsyncLocalToken,
+    AsyncUserInfo,
     Contact,
     ContactPoint,
-    User,
     pinyin_search_key,
 )
 from contact_manager.schema import DROP_ORDER
 
 
 # ── Accounts and credentials ─────────────────────────────────────────────────
+#
+# The account store belongs to `rhosocial.user`; these tests exercise the
+# library's credential path against a real PostgreSQL schema, and assert the
+# contract this service relies on: a token resolves to its local user, and
+# revocation, expiry and a disabled account all refuse it.
 
 
-async def test_open_account_issues_a_working_token(tables):
-    user, token = await User.open_account("alice")
-    assert token.startswith("cm_")
-    record = await User.resolve_token(token)
-    assert record.user_id == user.id
-    assert sorted(record.scope_list) == ["contact.contacts:read", "contact.contacts:write"]
+def _verifier():
+    from rhosocial.user.identity.profile import AsyncUserInfo
+    from rhosocial.user.identity.session import AsyncUserAccountSource
+    from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+
+    from contact_manager.config import get_identity_config, get_server_config
+
+    identity = get_identity_config()
+    resource = identity.resource_url(get_server_config().public_url)
+    return AsyncLocalTokenVerifier(
+        AsyncUserAccountSource(status_model=AsyncUserInfo), resource=resource
+    )
 
 
-async def test_duplicate_username_is_refused(tables):
-    await User.open_account("alice")
-    with pytest.raises(UsernameTaken):
-        await User.open_account("alice")
+async def test_a_local_token_resolves_to_its_account(tables, account):
+    user, token = account
+    principal = await _verifier().verify(token)
+    assert principal is not None
+    assert principal.subject == str(user.id)
+    assert principal.scopes == frozenset(SCOPES)
 
 
-async def test_unknown_token_is_refused(tables):
-    with pytest.raises(Unauthenticated):
-        await User.resolve_token("cm_nonexistent")
+async def test_an_unknown_token_is_refused(tables):
+    assert await _verifier().verify("not-a-token") is None
 
 
-async def test_revoked_token_is_refused(tables):
-    user, token = await User.open_account("alice")
-    record = await User.resolve_token(token)
-    await user.revoke_token(record.id)
-    with pytest.raises(Unauthenticated):
-        await User.resolve_token(token)
-
-
-async def test_expired_token_is_refused(tables):
-    from datetime import datetime, timedelta, timezone
-
-    user, _ = await User.open_account("alice")
-    past = datetime.now(timezone.utc) - timedelta(hours=1)
-    token, _tid = await user.issue_token(expires_at=past)
-    with pytest.raises(Unauthenticated):
-        await User.resolve_token(token)
-
-
-async def test_only_the_digest_is_stored(tables):
+async def test_only_the_digest_is_stored(tables, account):
     import hashlib
 
-    user, token = await User.open_account("alice")
-    record = await ApiToken.find_one(user.id)
-    assert record.token_hash == hashlib.sha256(token.encode()).hexdigest()
-    assert token not in record.token_hash
+    user, token = account
+    rows = await AsyncLocalToken.query().where(AsyncLocalToken.c.user_id == user.id).all()
+    assert len(rows) == 1
+    assert rows[0].token_hash == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in rows[0].token_hash
 
 
-async def test_closing_an_account_revokes_its_tokens(tables):
-    user, token = await User.open_account("alice")
-    await user.close_account()
-    # Revocation is checked first, so a closed account's own tokens come back as
-    # Unauthenticated rather than AccountClosed.
-    with pytest.raises(Unauthenticated):
-        await User.resolve_token(token)
-    assert (await ApiToken.find_one(user.id)).revoked_at is not None
+async def test_a_revoked_token_is_refused(tables):
+    from rhosocial.user.identity.profile import create_user_async
+    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+
+    user = await create_user_async("revoked", "revoked@example.test")
+    issued = await AsyncLocalTokenIssuer.issue(user.id, SCOPES)
+    assert await _verifier().verify(issued.token) is not None
+    await AsyncLocalTokenIssuer.revoke(issued.token_id)
+    assert await _verifier().verify(issued.token) is None
 
 
-async def test_deactivated_account_reports_account_closed(tables):
-    """The ``AccountClosed`` branch, reached the way it can actually be reached.
+async def test_an_expired_token_is_refused(tables):
+    from datetime import datetime, timedelta, timezone
 
-    ``close_account`` revokes the tokens, so the revocation check fires first.
-    ``AccountClosed`` is the backstop for an account deactivated without going
-    through it — an ``is_active`` edit made directly against the table, which is
-    exactly the case where telling the caller "your account is closed" is more
-    useful than "your token is unknown".
-    """
-    from contact_manager.errors import AccountClosed
+    from rhosocial.user.identity.profile import create_user_async
+    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
 
-    user, token = await User.open_account("alice")
-    user.is_active = False
-    await user.save()
-    with pytest.raises(AccountClosed):
-        await User.resolve_token(token)
+    user = await create_user_async("expired", "expired@example.test")
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    issued = await AsyncLocalTokenIssuer.issue(user.id, SCOPES, expires_at=past)
+    assert await _verifier().verify(issued.token) is None
 
 
-async def test_a_token_from_one_service_cannot_reach_another(tables, account):
-    """The table prefix is the isolation.  A bare random string is not in
-    ``cm_api_tokens``, so it never resolves — which is why the two services can
-    share a database without sharing identities."""
-    with pytest.raises(Unauthenticated):
-        await User.resolve_token("sm_" + "a" * 43)
+async def test_a_disabled_account_refuses_its_token(tables, account):
+    user, token = account
+    rows = await AsyncUserInfo.query().where(AsyncUserInfo.c.user_id == user.id).all()
+    rows[0].status = "disabled"
+    await rows[0].save()
+    assert await _verifier().verify(token) is None
 
 
 # ── Contact CRUD ─────────────────────────────────────────────────────────────
@@ -120,7 +110,7 @@ async def test_create_derives_the_search_columns(tables, account, as_user):
     assert stored.name_normalized == "张三"
     assert stored.name_pinyin == "zhangsan zs"
     assert stored.tags == ["friend"]
-    assert stored.user_id == user.id
+    assert stored.user_id == str(user.id)
 
 
 async def test_birthday_round_trips_as_a_date(tables, account):
@@ -185,7 +175,7 @@ async def test_point_user_id_is_forced(tables, account):
     point = ContactPoint(contact_id=contact.id, kind="mobile", value="1", user_id="99999")
     await point.save()
     stored = await ContactPoint.find_one(point.id)
-    assert stored.user_id == user.id
+    assert stored.user_id == str(user.id)
 
 
 async def test_make_primary_is_scoped_to_one_kind(tables, account):

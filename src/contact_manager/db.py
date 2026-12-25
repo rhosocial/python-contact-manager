@@ -1,4 +1,4 @@
-"""Backend wiring: one connection pool, one transaction scope per task.
+"""Backend wiring: one connection pool, one connection scope per task.
 
 Two problems this solves.
 
@@ -15,13 +15,21 @@ would collide.
 The answer is ``AsyncBackendPool``. ``pool.connection()`` acquires a backend for
 the current task and publishes it on a ContextVar, and ``Model.backend()``
 resolves that ContextVar *before* falling back to ``__backend__``
-(``base/base.py:806-822``). So inside the context every model — ``Contact``,
-``ContactPoint``, ``User``, ``ApiToken`` — resolves to the same connection,
+(``base/base.py:1404-1419``). So inside the context every model — the address
+book's and the identity library's alike — resolves to the same connection,
 different tasks get different connections, and the whole scope is released on
 exit.
 
+Two scopes, used by different callers:
+
+* :func:`request_scope` — for a server request.  It only uses the pool's own
+  ContextVar, so two concurrent tasks cannot overwrite each other's binding.
+* :func:`connection` — for a one-shot CLI process or a test, where binding the
+  class attribute is also what makes models usable *outside* the scope (e.g.
+  the ORM's table metadata).  It is not safe for concurrent use.
+
 ``Model.__backend__`` is still populated as the fallback for code that runs
-outside any pool context (``setup_db``, mostly).
+outside any pool context.
 """
 
 from __future__ import annotations
@@ -77,18 +85,32 @@ def current_pool() -> AsyncBackendPool | None:
 
 
 @asynccontextmanager
+async def request_scope(pool: AsyncBackendPool) -> AsyncIterator[AsyncPostgresBackend]:
+    """Bind one pooled connection for one request, through the pool's ContextVar.
+
+    This is what a server request uses.  It deliberately does **not** write
+    ``Model.__backend__``: that attribute is process-wide, so two concurrent
+    requests writing it would race and one could restore a binding that belongs
+    to the other.  The pool's own ContextVar is per task and propagates into
+    the child tasks a request creates, which is exactly the isolation a
+    concurrent server needs.
+
+    Reentrant: a nested scope reuses the outer connection rather than acquiring
+    a second one, because the pool's connection ContextVar is already set.
+    """
+    async with pool.connection() as backend:
+        yield backend
+
+
+@asynccontextmanager
 async def connection(pool: AsyncBackendPool) -> AsyncIterator[AsyncPostgresBackend]:
     """Bind one pooled connection to the models for the duration of the block.
 
-    This is the coroutine-scope boundary, and it is what ``rhosocial-activerecord``'s
-    own FastAPI example does: acquire a connection, point the models at it,
-    yield, and put them back.  A model operation outside this block has no
-    business reaching the database, and there is no longer a process-wide
-    binding for it to fall back on -- which is the point.
-
-    Reentrant: a nested ``connection()`` reuses the outer connection rather than
-    acquiring a second, because the pool's own context is already a ContextVar
-    and the second acquire would deadlock against a pool at ``max_size``.
+    This is the coroutine-scope boundary for a one-shot process (the CLI) and
+    for tests, where a model operation has to work even outside the scope:
+    ``__backend__`` is the fallback that ``Model.backend()`` uses when no
+    ContextVar is set.  A server request uses :func:`request_scope` instead —
+    binding a class attribute per request is not safe under concurrency.
 
     The previous bindings are restored rather than cleared.  A caller that
     configured the models itself before entering would otherwise find them
@@ -110,3 +132,26 @@ async def close_pool(pool: AsyncBackendPool | None) -> None:
     """Close the pool, if there is one."""
     if pool is not None and not pool.is_closed:
         await pool.close()
+
+
+@asynccontextmanager
+async def transaction():
+    """Run a unit of work in a transaction, joining one that is already open.
+
+    Prefers the pool's ``transaction()``, which already handles reentrancy and
+    rollback and is scoped to the current task's connection.  The fallback is
+    ``Model.transaction()``, whose manager is instance-level: a nested call on
+    a shared backend would commit the enclosing unit's work early and then let
+    the outer context commit again.
+    """
+    pool = current_pool()
+    if pool is not None:
+        async with pool.transaction():
+            yield
+        return
+    backend = MODELS[0].backend()
+    if backend.in_transaction:
+        yield
+    else:
+        async with MODELS[0].transaction():
+            yield

@@ -11,12 +11,13 @@ The pre-brand spelling ``CONTACT_<FIELD>`` is still read, through the same
 accessor, as a one-release alias: the branded name wins when both are set, an
 alias use is logged once, and the alias is removed in the next release.
 
-Four groups:
+Five groups:
 
-* database connection — ``<BRAND>_CONTACT_DB_*``
+* database connection — ``<BRAND>_CONTACT_DB_*`` (including the schema name)
 * bearer token for local callers — ``<BRAND>_CONTACT_TOKEN`` / ``…_TOKEN_FILE``
 * remote server — ``<BRAND>_CONTACT_BIND_*``, ``…_PUBLIC_URL``
 * identity system — ``<BRAND>_CONTACT_IDENTITY_*``
+* standalone sign-in — ``<BRAND>_CONTACT_WEB_*`` (only read in ``local`` mode)
 
 The identity selector is the strict one: ``…_CONTACT_IDENTITY_SYSTEM`` names
 exactly one system, and supplying the coordinates of the other is an error
@@ -62,6 +63,14 @@ DB_FIELDS = (
     "DB_USER",
     "DB_PASSWORD",
 )
+
+#: The PostgreSQL schema every table of this deployment lives in.  One schema
+#: per application keeps contact-manager and schedule-manager disjoint even when
+#: they share a database, and it is what qualifies both this service's own DDL
+#: and the identity tables it imports from ``rhosocial.user``.  A default, not a
+#: required value: a single-team install gets ``cm`` without saying anything.
+DB_SCHEMA_FIELD = "DB_SCHEMA"
+DEFAULT_DB_SCHEMA = "cm"
 
 TOKEN_FIELDS = ("TOKEN_FILE", "TOKEN")
 
@@ -293,6 +302,19 @@ def _require(names: EnvironmentNames, fields: tuple[str, ...], *, what: str) -> 
         )
 
 
+def get_schema_name() -> str:
+    """The PostgreSQL schema this deployment owns (``…_CONTACT_DB_SCHEMA``).
+
+    Named once here and used by three readers that must agree: the backend
+    configuration (which qualifies every SQL object reference), the DDL
+    (which qualifies the tables and the foreign keys between them), and the
+    provisioning migration.  An empty value means "no schema": name resolution
+    falls back to the connection's ``search_path``, which is right for a
+    single-schema development database.
+    """
+    return EnvironmentNames.from_environment().read(DB_SCHEMA_FIELD, DEFAULT_DB_SCHEMA).strip()
+
+
 def get_db_config() -> PostgresConnectionConfig:
     """Get database connection config from environment variables."""
     names = EnvironmentNames.from_environment()
@@ -303,6 +325,7 @@ def get_db_config() -> PostgresConnectionConfig:
         database=names.read("DB_NAME"),
         username=names.read("DB_USER"),
         password=names.read("DB_PASSWORD"),
+        default_schema=get_schema_name() or None,
     )
 
 
@@ -512,9 +535,11 @@ class IdentitySystem(StrEnum):
     """The identity system a deployment selected for its whole lifetime.
 
     ``local``
-        This service issues and checks its own opaque tokens (``cm_api_tokens``)
-        and owns its users.  Nothing outside the process is consulted, which is
-        what a single team running one instance wants.
+        This service signs people in itself: ``rhosocial.user`` owns the
+        ``users`` / ``user_infos`` / ``password_auths`` / ``local_tokens``
+        tables in this deployment's schema, the browser carries a signed
+        host-only session cookie, and MCP callers present an opaque local
+        token.  Nothing outside the process is consulted.
 
     ``agentplane``
         A central OAuth 2.1 authorization server issues short-lived JWTs; every
@@ -706,3 +731,95 @@ class IdentityConfig:
 def get_identity_config() -> IdentityConfig:
     """Read the identity block once per process."""
     return IdentityConfig.from_environment()
+
+
+# ── Standalone sign-in ───────────────────────────────────────────────────────
+#
+# Only a ``local`` deployment serves a browser sign-in; a console deployment
+# authenticates people at the shared issuer and never reads this block.  Every
+# value is deployment-owned, so it is read here (the one settings module) and
+# handed to ``standalone.StandaloneIdentity`` as a frozen value object.
+
+#: The fields of the standalone sign-in block.
+WEB_FIELDS = (
+    "WEB_SESSION_COOKIE",
+    "WEB_SESSION_SECRET",
+    "WEB_SESSION_TTL",
+    "WEB_SESSION_SECURE",
+    "WEB_SESSION_SAMESITE",
+    "WEB_CSRF_COOKIE",
+    "WEB_CSRF_FIELD",
+    "WEB_LOCALE_COOKIE",
+)
+
+#: Twelve hours: a working day in front of one address book.  The signed cookie
+#: carries the same window, and every verification re-reads the account row.
+DEFAULT_SESSION_TTL_SECONDS = 12 * 60 * 60
+
+#: ``lax`` rather than ``strict``: the sign-in form is reached by a redirect from
+#: a link, and ``strict`` would withhold the cookie on that first navigation.
+DEFAULT_SESSION_SAMESITE = "lax"
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    """The standalone sign-in surface's deployment values.
+
+    Host-only by construction: there is no ``domain`` field, because each
+    application serves this surface on its own origin and a ``Domain=`` cookie
+    is exactly the shared-container shape this design rejects.
+
+    ``session_secret`` is the one value with no default.  It signs the session
+    cookie, so a deployment that has not set it cannot serve a sign-in at all —
+    failing at startup is better than accepting a cookie signed by a secret
+    nobody chose.
+    """
+
+    session_cookie: str
+    session_secret: str
+    session_ttl: int
+    session_secure: bool
+    session_samesite: str
+    csrf_cookie: str
+    csrf_field: str
+    locale_cookie: str
+
+
+def get_web_config() -> WebConfig:
+    """Read the standalone sign-in block (``local`` mode only)."""
+    names = EnvironmentNames.from_environment()
+    secret = (names.value("WEB_SESSION_SECRET") or "").strip()
+    if not secret:
+        raise ConfigurationError(
+            f"{names.branded('WEB_SESSION_SECRET')} is required: a local deployment "
+            "signs its session cookie with it"
+        )
+    try:
+        ttl = int(names.read("WEB_SESSION_TTL", str(DEFAULT_SESSION_TTL_SECONDS)))
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"{names.branded('WEB_SESSION_TTL')} must be an integer number of seconds"
+        ) from exc
+    if ttl <= 0:
+        raise ConfigurationError(
+            f"{names.branded('WEB_SESSION_TTL')} must be positive"
+        )
+    secure_raw = (names.value("WEB_SESSION_SECURE") or "").strip().lower()
+    if secure_raw:
+        secure = secure_raw in ("1", "true", "yes", "on")
+    else:
+        # A cookie may only travel over TLS unless the deployment is a loopback
+        # development install; deriving it from the published URL keeps the
+        # two from disagreeing.
+        secure = get_server_config().scheme != "http"
+    samesite = (names.value("WEB_SESSION_SAMESITE") or DEFAULT_SESSION_SAMESITE).strip().lower()
+    return WebConfig(
+        session_cookie=names.read("WEB_SESSION_COOKIE", "contact_session"),
+        session_secret=secret,
+        session_ttl=ttl,
+        session_secure=secure,
+        session_samesite=samesite,
+        csrf_cookie=names.read("WEB_CSRF_COOKIE", "contact_csrf"),
+        csrf_field=names.read("WEB_CSRF_FIELD", "csrf_token"),
+        locale_cookie=names.read("WEB_LOCALE_COOKIE", "contact_locale"),
+    )

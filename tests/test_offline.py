@@ -1,9 +1,13 @@
 """Offline tests: no database needed.
 
-Identity context, generated SQL, DDL rendering, validation, and the name
-normalisation / pinyin derivation.  The isolation contract is asserted through
-generated SQL rather than by observing results, because that checks the contract
-directly instead of checking one instance of it.
+Generated SQL, DDL rendering, validation, name normalisation and pinyin
+derivation.  The isolation contract is asserted through generated SQL rather
+than by observing results, because that checks the contract directly instead of
+checking one instance of it.
+
+Identity — sign-in, sessions, local tokens — is covered by ``test_identity.py``
+over an in-memory SQLite store; this file stays about the address book and the
+schema a deployment renders.
 """
 
 from __future__ import annotations
@@ -20,22 +24,18 @@ from contact_manager.models import (
     POINT_KINDS,
     SCOPES,
     SORTABLE_FIELDS,
-    ApiToken,
-    ApiTokenScope,
     Contact,
     ContactPoint,
-    User,
     normalize_name,
     pinyin_search_key,
 )
 from contact_manager.schema import (
     DROP_ORDER,
     INDEX_EXPRESSIONS,
-    NamedQuery,
     TABLE_EXPRESSIONS,
+    SchemaStatements,
 )
 from contact_manager.schema.migrations import CreateSchema
-from contact_manager.schema.queries import CREATE_STATEMENTS
 from contact_manager.tables import ALL_TABLES, TABLE_PREFIX
 
 
@@ -56,19 +56,29 @@ def _persisted(record):
 # ── Table names ──────────────────────────────────────────────────────────────
 
 
-def test_every_table_is_prefixed():
-    """The prefix is what keeps this service disjoint in a shared database."""
+def test_every_own_table_is_prefixed():
+    """The prefix is what keeps this service's names disjoint in a shared schema."""
     for name in ALL_TABLES:
         assert name.startswith(TABLE_PREFIX), name
 
 
 def test_table_and_model_agree():
     """A typo in one place would only surface as a missing relation at runtime."""
-    assert User.table_name() == "cm_users"
-    assert ApiToken.table_name() == "cm_api_tokens"
-    assert ApiTokenScope.table_name() == "cm_api_token_scopes"
     assert Contact.table_name() == "cm_contacts"
     assert ContactPoint.table_name() == "cm_contact_points"
+
+
+def test_the_identity_tables_are_the_library_s() -> None:
+    """This service declares no account table of its own."""
+    assert "cm_users" not in ALL_TABLES
+    assert "cm_api_tokens" not in ALL_TABLES
+    assert "cm_api_token_scopes" not in ALL_TABLES
+    assert SchemaStatements.LIBRARY_TABLES == (
+        "users",
+        "user_infos",
+        "password_auths",
+        "local_tokens",
+    )
 
 
 def test_index_names_are_prefixed(offline_backend):
@@ -81,8 +91,6 @@ def test_index_names_are_prefixed(offline_backend):
 def test_drop_order_is_children_first():
     """A child dropped after its parent would need CASCADE; none is declared."""
     assert DROP_ORDER.index("cm_contact_points") < DROP_ORDER.index("cm_contacts")
-    assert DROP_ORDER.index("cm_api_token_scopes") < DROP_ORDER.index("cm_api_tokens")
-    assert DROP_ORDER[-1] == "cm_users"
     assert len(DROP_ORDER) == len(ALL_TABLES)
 
 
@@ -103,7 +111,7 @@ def test_query_with_identity_carries_the_filter(offline_backend, as_user):
 
 def test_both_owned_tables_are_scoped(offline_backend, as_user):
     """The point table is where a missed filter would be least obvious."""
-    with as_user("7"):
+    with as_user("42"):
         assert '"user_id" = %s' in Contact.query().to_sql()[0]
         assert '"user_id" = %s' in ContactPoint.query().to_sql()[0]
 
@@ -122,56 +130,51 @@ def test_soft_delete_filter_is_applied(offline_backend, as_user):
 # ── DDL ──────────────────────────────────────────────────────────────────────
 
 
-def test_contacts_ddl(offline_backend):
-    sql = next(
-        f(offline_backend.dialect).to_sql()[0]
-        for n, f in TABLE_EXPRESSIONS
-        if n == "cm_contacts"
+def _ddl(offline_backend, table: str) -> str:
+    return next(
+        factory(offline_backend.dialect).to_sql()[0]
+        for name, factory in TABLE_EXPRESSIONS
+        if name == table
     )
+
+
+def test_contacts_ddl(offline_backend):
+    sql = _ddl(offline_backend, "cm_contacts")
     assert '"name_normalized" VARCHAR(100) NOT NULL' in sql
     assert '"name_pinyin" VARCHAR(200) NOT NULL' in sql
     assert '"birthday" DATE' in sql
     assert '"deleted_at"' in sql
     # The row owner is text with no foreign key: identity is the caller's
-    # opaque key, and the local directory is a standalone-mode detail.
+    # opaque key, and the local account store is a standalone-mode detail.
     assert '"user_id" TEXT NOT NULL' in sql
     assert "REFERENCES" not in sql
 
 
 def test_contacts_has_no_unique_constraint(offline_backend):
     """Duplicate names are legitimate, so no UNIQUE may appear on the table."""
-    sql = next(
-        f(offline_backend.dialect).to_sql()[0]
-        for n, f in TABLE_EXPRESSIONS
-        if n == "cm_contacts"
-    )
-    assert "UNIQUE" not in sql.upper()
+    assert "UNIQUE" not in _ddl(offline_backend, "cm_contacts").upper()
 
 
 def test_contact_points_cascade_from_contacts(offline_backend):
     """A point is a child of its contact and has no meaning without it.  Its
     ``user_id`` carries **no** foreign key: the owner is the caller's opaque
     key, and a console deployment has no local account row to point at."""
-    sql = next(
-        f(offline_backend.dialect).to_sql()[0]
-        for n, f in TABLE_EXPRESSIONS
-        if n == "cm_contact_points"
-    )
+    sql = _ddl(offline_backend, "cm_contact_points")
     assert 'REFERENCES "cm_contacts"("id") ON DELETE CASCADE' in sql
-    assert '"cm_users"' not in sql
+    assert '"users"' not in sql
 
 
 def test_named_queries_resolve_by_their_dotted_name(offline_backend):
     """The CLI addresses these by name; the tests must render the same objects."""
     for _name, factory in TABLE_EXPRESSIONS:
         statement = resolve_named_expression(
-            NamedQuery.qualified(factory), offline_backend.dialect
+            f"{factory.__module__}.{factory.__qualname__}", offline_backend.dialect
         )
         assert statement.to_sql() == factory(offline_backend.dialect).to_sql()
 
 
-def test_migration_applies_the_same_named_queries(offline_backend):
-    """Provisioning is the ordered list, not a second copy of the schema."""
+def test_the_migration_applies_the_ordered_plan(offline_backend):
+    """Provisioning is the ordered plan, not a second copy of the schema."""
     applied: list = []
 
     class _ApplyRecorder:
@@ -181,7 +184,8 @@ def test_migration_applies_the_same_named_queries(offline_backend):
             applied.extend(expressions)
 
     CreateSchema().up(_ApplyRecorder())
-    assert len(applied) == len(CREATE_STATEMENTS)
+    plan = SchemaStatements(offline_backend.dialect, CreateSchema.schema_name())
+    assert len(applied) == len(plan.create())
     assert all(statement.to_sql()[0] for statement in applied)
 
 
@@ -333,6 +337,13 @@ def test_every_prepare_hook_runs(offline_backend, as_user):
 
 def test_scope_vocabulary_is_closed():
     assert SCOPES == ("contact.contacts:read", "contact.contacts:write")
+
+
+def test_scope_validation_refuses_an_unknown_name():
+    from contact_manager.models import ScopeVocabulary
+
+    with pytest.raises(ValueError, match="unknown scope"):
+        ScopeVocabulary.validate(["contacts:admin"])
 
 
 def test_every_tool_has_a_scope_except_whoami():

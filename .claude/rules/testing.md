@@ -39,18 +39,24 @@ Copy `.env.example` to `.env` and fill in your local values.
 `conftest.db_config` **skips** the live suites when the host is unreachable, so
 the two offline files still run anywhere.
 
-A live database can be shared with `schedule-manager` — the `cm_` prefix keeps
-the tables apart — but the `tables` fixture drops and recreates **only** this
-service's tables. If it ever drops anything outside the `cm_` namespace, that is
-a bug, not a test-hygiene issue: it would destroy another service's data.
+A live database can be shared with `schedule-manager` — each application owns a
+schema (`RHOSOCIAL_CONTACT_DB_SCHEMA`, default `cm`) — but the `tables` fixture
+drops and recreates **only** this deployment's tables in that schema. If it ever
+drops anything outside it, that is a bug, not a test-hygiene issue: it would
+destroy another service's data.
+
+The identity tests need no PostgreSQL at all: `conftest.offline_identity` builds
+an in-memory SQLite database carrying `rhosocial.user`'s tables, and the composed
+ASGI application is driven in-process. Only the address book's DDL is
+PostgreSQL-specific.
 
 ## Test Patterns
 
 - The `tables` fixture drops *before* creating, not only after. A table left
   over from an older schema survives `CREATE TABLE IF NOT EXISTS` and then breaks
   a `user_id` index.
-- Use `db.create_pool()` / `db.connection()`, never `Model.configure()` per
-  class. Building a pool per test costs a full connect plus introspection every
+- Use `db.create_pool()` with `db.request_scope()` (a server request) or
+  `db.connection()` (a one-shot scope), never `Model.configure()` per class. Building a pool per test costs a full connect plus introspection every
   time.
 - When a test needs to stub a classmethod, use `monkeypatch.setattr`. Assigning
   `Model.method = ...` outlives the test and silently disables real behaviour for

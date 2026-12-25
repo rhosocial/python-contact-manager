@@ -18,7 +18,7 @@ from collections.abc import Mapping
 
 from rhosocial.agentplane.security.scopes import NO_SCOPE
 
-from .models.user import READ, WRITE
+from .scopes import READ, WRITE
 
 CLIENT_ID = "contact-manager"
 

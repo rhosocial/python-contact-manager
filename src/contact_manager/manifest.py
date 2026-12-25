@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import __version__
 from .config import IdentityConfig, ServerConfig
-from .models import APP_ID, READ, SCOPES, WRITE
+from .scopes import APP_ID, READ, SCOPES, WRITE
 
 #: ``app_id`` is the permission namespace prefix, so it may not contain the
 #: ``.`` that separates ``<app_id>.<resource>``.
