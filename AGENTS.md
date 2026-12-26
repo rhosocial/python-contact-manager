@@ -82,6 +82,51 @@ RHOSOCIAL_CONTACT_WEB_SESSION_SECRET=…                         # local only, r
 The pre-brand `CONTACT_<FIELD>` names are accepted as aliases for one release:
 the branded name wins when both are set, and a read alias is logged.
 
+## Identity provider and dependency direction
+
+Identity is a framework capability, not a per-application assembly:
+`python-agentplane` owns the `IdentityProvider` interface and both full
+implementations (`ConsoleIdentityProvider` / `LocalIdentityProvider`) as library
+classes that never import `agentplane_console`.  This repository still runs its
+own thin seams (`credentials.py`, `standalone.py`); until the provider is
+imported they must keep the same boundaries — exactly one assembly selects a
+mode, nothing below it branches on `if mode == ...`, and the request path never
+calls the console or the issuer.
+
+The dependency direction is one-way:
+
+```
+rhosocial.user (library; imports neither the framework nor any application)
+        ↑ optional extra: agentplane[local-identity]
+python-agentplane (framework library + console application)
+        ↑
+this application (and the other domain applications)
+```
+
+`rhosocial.user` is the account store this service's *local* mode is built on and
+is currently declared directly.  When the provider lands it moves behind
+agentplane's `local-identity` extra and this project stops declaring it;
+`rhosocial.agentplane_console` is never imported here.
+
+### Dependency sources
+
+Every sibling in `pyproject.toml` is a `git+https` direct reference to the branch
+it is developed on — `python-activerecord` and `python-activerecord-postgres` at
+`feature/backend-suggestions`, `python-agentplane` at `main`, `python-user` and
+`agentplane-webui` at `main` — never a bare package name and never a local path.
+`python-user` and `agentplane-webui` are private, so an installer must authorise
+the clone before it installs, with the rewrite the sibling repositories' workflows
+use:
+
+```bash
+git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
+```
+
+This repository has no CI workflow yet: when one is added it authorises siblings
+that way and installs with `pip install -e ".[dev]"`, rather than checking a
+sibling out by path.  The read-token secret lives in the workflow that is created,
+not in a second dependency list.
+
 ## Hard rules
 
 These are load-bearing. Changing one without reading the reasoning can open a
@@ -267,6 +312,34 @@ re-litigated by accident.
   and the SDK's hierarchical comparison would only widen what has already been
   narrowed. `required_scopes` is also left empty there — the SDK's requirement is
   all-or-nothing — and the per-tool check lives in `ScopeEnforcement`.
+
+## Permission declaration
+
+This service defines two scopes (`contact.contacts:read` / `contact.contacts:write`)
+over thirteen tools, so it owes both halves of the declaration.
+
+- **Machine-readable** is `AppManifest.permissions`, generated from `SCOPES` with
+  labels from `PERMISSION_LABELS` and published at `/.well-known/agent-app.json`.
+  A scope added to `SCOPES` without a label still publishes, but as a bare name
+  (`permission_label` falls back to the scope itself), and no test fails today —
+  the label-coverage guard belongs with the work below.
+- **Human-readable** needs a management surface (`/admin/permissions`). This
+  deployment has none: the only browser surface is the library's sign-in page, and
+  there is no page catalogue to render from. A page invented now would have to
+  invent its own strings and its own authorization story, so the half is not built.
+  The inventory and the exact shape it must take are recorded in
+  `.claude/plan/2026-12-26/permission-declaration.md` (local, untracked).
+
+When it lands, the requirements are the same ones the manifest already follows:
+the page reads from `scopes.SCOPES` and `auth.MCP_TOOL_SCOPES`, never from a second
+list; each scope states what it allows, its suggested holder, its risk and where it
+is enforced; related systems come from the identity block and are omitted when
+absent; other applications appear only as a deployment-provided read-only
+projection, otherwise the page says this application does not enumerate the
+deployment. A guard test asserts that every scope is declared, every tool maps to a
+declared scope, every scope has a label in the six languages, and no declaration is
+an orphan; the page itself is verified by static render (six languages, RTL), not by
+signing in.
 
 ## Rules
 

@@ -19,6 +19,7 @@
   {# The shared design system, served by this process at /static/webui. #}
   <link rel="stylesheet" href="/static/webui/tokens.css">
   <link rel="stylesheet" href="/static/webui/base.css">
+  {% block head %}{% endblock %}
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -33,7 +34,7 @@
            is the selected option.  A choice is remembered by a host-only
            cookie the surface itself reads. #}
         <form method="get" action="/locale" class="locale-switch">
-          <input type="hidden" name="next" value="{{ request.url.path }}">
+          <input type="hidden" name="next" value="{{ request.url.path if request else '/admin/permissions' }}">
           <label class="locale-switch__label">
             <span class="visually-hidden">Language</span>
             <select class="locale-switch__select" name="lang" aria-label="Language">

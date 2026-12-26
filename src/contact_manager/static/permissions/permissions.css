@@ -1,0 +1,126 @@
+/* src/contact_manager/static/permissions/permissions.css
+   Shell components for the permission declaration page.  Only logical
+   properties are used, so the Arabic (dir="rtl") page mirrors without
+   overrides.  Values come from tokens.css. */
+
+.container {
+  max-inline-size: 72rem;
+  margin-inline: auto;
+  padding-inline: var(--space-4);
+  padding-block: var(--space-5);
+}
+
+.page-head {
+  margin-block-end: var(--space-5);
+}
+
+.page-subtitle {
+  color: var(--muted);
+  margin-block-end: var(--space-5);
+}
+
+.card {
+  background: var(--surface);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-card);
+  padding: var(--space-4);
+  margin-block-end: var(--space-4);
+}
+
+.card__title {
+  margin-block-end: var(--space-3);
+}
+
+.table {
+  inline-size: 100%;
+}
+
+.table code {
+  overflow-wrap: anywhere;
+}
+
+.plain-list {
+  list-style: none;
+  padding-inline-start: 0;
+  margin-block: 0;
+}
+
+.plain-list li {
+  padding-block: var(--space-1);
+  border-block-end: 1px solid var(--border);
+}
+
+.empty {
+  color: var(--muted);
+  margin-block: 0;
+}
+
+.button {
+  display: inline-block;
+  padding: var(--control-padding-block) var(--control-padding-inline);
+  border: var(--border-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.topbar {
+  border-block-end: 1px solid var(--border);
+}
+
+.topbar__inner,
+.footer__inner {
+  max-inline-size: 72rem;
+  margin-inline: auto;
+  padding: var(--space-3) var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.brand,
+.locale-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.brand__mark {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 1.75rem;
+  block-size: 1.75rem;
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  inset-block-start: -3rem;
+  inset-inline-start: var(--space-3);
+  padding: var(--space-2);
+  background: var(--surface);
+  z-index: 10;
+}
+
+.skip-link:focus {
+  inset-block-start: var(--space-2);
+}
+
+.footer {
+  border-block-start: 1px solid var(--border);
+  color: var(--muted);
+}

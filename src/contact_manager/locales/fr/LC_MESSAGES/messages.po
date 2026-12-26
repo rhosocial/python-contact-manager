@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: contact-manager 0.1.0\n"
+"Language: fr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Permissions"
+msgstr "Autorisations"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "Ce que cette application peut être amenée à faire et le sens de chaque autorisation. Le même tableau est publié de façon lisible par machine dans le manifeste de l'application."
+
+msgid "This application"
+msgstr "Cette application"
+
+msgid "Multi-user address book over MCP (Streamable HTTP) and CLI, scoped to the authenticated caller."
+msgstr "Carnet d'adresses multi-utilisateurs via MCP (Streamable HTTP) et CLI, limité à l'appelant authentifié."
+
+msgid "Base URL"
+msgstr "URL de base"
+
+msgid "Scopes"
+msgstr "Portées"
+
+msgid "Scope"
+msgstr "Portée"
+
+msgid "What it allows"
+msgstr "Ce qu'elle autorise"
+
+msgid "Suggested holder"
+msgstr "Titulaire suggéré"
+
+msgid "Risk"
+msgstr "Risque"
+
+msgid "Enforced on"
+msgstr "Appliquée sur"
+
+msgid "Related systems"
+msgstr "Systèmes associés"
+
+msgid "Identity system"
+msgstr "Système d'identité"
+
+msgid "Sign-in"
+msgstr "Connexion"
+
+msgid "Issuer"
+msgstr "Émetteur"
+
+msgid "Audience"
+msgstr "Audience"
+
+msgid "JWKS"
+msgstr "JWKS"
+
+msgid "No related systems are configured."
+msgstr "Aucun système associé n'est configuré."
+
+msgid "Other applications"
+msgstr "Autres applications"
+
+msgid "Not enumerated by this application"
+msgstr "Non énumérée par cette application"
+
+msgid "Sign-in required"
+msgstr "Connexion requise"
+
+msgid "Sign in to view the permission declaration."
+msgstr "Connectez-vous pour consulter la déclaration des autorisations."
+
+msgid "Sign in"
+msgstr "Se connecter"
+
+msgid "anonymous"
+msgstr "anonyme"
+
+msgid "user"
+msgstr "utilisateur"
+
+msgid "operator"
+msgstr "opérateur"
+
+msgid "agent"
+msgstr "agent"
+
+msgid "low"
+msgstr "faible"
+
+msgid "medium"
+msgstr "moyen"
+
+msgid "high"
+msgstr "élevé"
+
+msgid "Read the caller's own contacts and export them as vCard 4.0."
+msgstr "Lire les contacts de l'appelant et les exporter au format vCard 4.0."
+
+msgid "Create, update, soft-delete and import the caller's own contacts and their contact points."
+msgstr "Créer, modifier, supprimer logiquement et importer les contacts de l'appelant et leurs coordonnées."
+
+msgid "Report the caller's own identity and granted scopes."
+msgstr "Indiquer l'identité de l'appelant et les portées qui lui sont accordées."

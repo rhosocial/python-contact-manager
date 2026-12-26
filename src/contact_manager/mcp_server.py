@@ -36,9 +36,10 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any, AsyncIterator, Optional
+from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.context import ServerMiddleware
@@ -47,13 +48,14 @@ from mcp.server.transport_security import TransportSecuritySettings
 from rhosocial.agentplane.security.config import (
     HEALTH_PATH,
     MCP_PATH,
+    PRM_PATH,
     ServiceConfig,
 )
-from rhosocial.agentplane.security.config import PRM_PATH as PRM_PATH
 from rhosocial.agentplane.shell.mcp import auth_settings, build_mcp_app
 
 from .auth import MCP_TOOL_SCOPES
 from .config import (
+    DEFAULT_SESSION_SAMESITE,
     IdentityConfig,
     ServerConfig,
     configure_logging,
@@ -68,7 +70,8 @@ from .db import close_pool, create_pool, request_scope
 from .identity import current_user_id
 from .manifest import AgentAppManifest
 from .models import AsyncUserInfo, Contact, ContactPoint
-from .scopes import SCOPES
+from .permissions import DeclarationCatalogue, PermissionCatalogue
+from .scopes import APP_ID, SCOPES
 from .vcard import VCardError, VCardService
 
 MANIFEST_PATH = AgentAppManifest.PATH
@@ -147,7 +150,7 @@ class _ServiceEndpoints:
     and the manifest names permissions, never a token.
     """
 
-    __slots__ = ("_app", "_server", "_manifest", "_health_paths")
+    __slots__ = ("_app", "_health_paths", "_manifest", "_server")
 
     def __init__(
         self, app: Any, server: ServerConfig, identity: IdentityConfig
@@ -261,12 +264,12 @@ class _Assembly:
 
     __slots__ = (
         "identity",
-        "server_config",
         "resource",
+        "server",
+        "server_config",
         "source",
         "standalone",
         "verifier",
-        "server",
     )
 
     def __init__(
@@ -368,15 +371,62 @@ class _Assembly:
             allowed_origins=self.server_config.effective_allowed_origins(),
         )
 
+    def _permissions_surface(self) -> Any:
+        """The read-only management surface hosting /admin/permissions.
+
+        Only this composition root selects the browser credential: the local
+        signed session in standalone mode, or the shared access-token cookie
+        verified by the same JWKS verifier as MCP in console mode.  The page
+        itself never branches on identity mode.
+        """
+        from .permissions_web import PermissionsWebSurface
+
+        catalogue = DeclarationCatalogue(
+            server=self.server_config,
+            identity=self.identity,
+            manifest=AgentAppManifest(self.server_config, self.identity),
+        )
+        translations = PermissionCatalogue()
+        if self.standalone is not None:
+            web = get_web_config()
+            surface = self.standalone.login_surface(web)
+
+            async def _local_browser(request: Any) -> bool:
+                cookie = request.cookies.get(web.session_cookie, "")
+                return await surface.verifier.verify(cookie) is not None
+
+            return PermissionsWebSurface(
+                catalogue=catalogue,
+                translations=translations,
+                locale_cookie=web.locale_cookie,
+                locale_secure=web.session_secure,
+                locale_samesite=web.session_samesite,
+                authenticate=_local_browser,
+                sign_in_url=surface.login_path,
+            )
+
+        identity = self.identity
+
+        async def _console_browser(request: Any) -> bool:
+            cookie = request.cookies.get(identity.access_cookie, "")
+            return await self.verifier.verify(cookie) is not None
+
+        return PermissionsWebSurface(
+            catalogue=catalogue,
+            translations=translations,
+            locale_cookie=f"{APP_ID}_locale",
+            locale_secure=self.server_config.scheme != "http",
+            locale_samesite=DEFAULT_SESSION_SAMESITE,
+            authenticate=_console_browser,
+            sign_in_url="",
+        )
+
     def app(self) -> Any:
         """The ASGI application: this service's endpoints over the assembly.
 
-        A console deployment serves the assembly directly: there is no local
-        account to sign in to, and its callers authenticate at the shared
-        issuer.  A standalone deployment wraps it in its own origin's web app 鈥?
-        the shipped login surface, a session view and a service card 鈥?and
-        delegates everything else, including ``/mcp`` and the well-known paths,
-        to the same assembly.
+        Both modes host the read-only permission declaration page on this
+        origin.  Everything the web surface does not claim -- ``/mcp``, the
+        RFC 9728 document, probes -- reaches the same agentplane assembly.
         """
         mcp_app = build_mcp_app(
             self.server,
@@ -391,10 +441,22 @@ class _Assembly:
             resolve_projection=False,
             transport_security=self.transport_security(),
         )
-        app = mcp_app
+        surface = self._permissions_surface()
         if self.standalone is not None:
             app = self.standalone.app(
-                mcp_app, web=get_web_config(), resource=self.resource
+                mcp_app,
+                web=get_web_config(),
+                resource=self.resource,
+                permissions_router=surface.permissions_router(),
+            )
+        else:
+            from .routing import WebAndMcp
+
+            app = WebAndMcp(
+                surface.app(),
+                mcp_app,
+                paths=surface.WEB_PATHS,
+                prefixes=surface.WEB_PREFIXES,
             )
         return _ServiceEndpoints(app, self.server_config, self.identity)
 
@@ -430,7 +492,7 @@ def _point_to_dict(p: ContactPoint) -> dict:
     }
 
 
-def _group_points(points: Optional[list]) -> dict:
+def _group_points(points: list | None) -> dict:
     """Group contact points by kind, primary first inside each group.
 
     Grouping is done here rather than in SQL: it is presentation, it keeps the
@@ -444,7 +506,7 @@ def _group_points(points: Optional[list]) -> dict:
     return grouped
 
 
-def _contact_to_dict(c, points: Optional[list] = None) -> dict:
+def _contact_to_dict(c, points: list | None = None) -> dict:
     """Render a contact.
 
     ``points`` is only meaningful when the caller passed ``derived=True``; without
@@ -471,7 +533,7 @@ def _contact_to_dict(c, points: Optional[list] = None) -> dict:
     return data
 
 
-async def _resolve_contact(contact_id: int) -> tuple[Optional[Contact], Optional[dict]]:
+async def _resolve_contact(contact_id: int) -> tuple[Contact | None, dict | None]:
     """Load one of the caller's contacts, or an error payload.
 
     Every path that takes a contact id goes through here.  ``Contact.find_one``
@@ -484,7 +546,7 @@ async def _resolve_contact(contact_id: int) -> tuple[Optional[Contact], Optional
     return contact, None
 
 
-async def _resolve_point(point_id: int) -> tuple[Optional[ContactPoint], Optional[dict]]:
+async def _resolve_point(point_id: int) -> tuple[ContactPoint | None, dict | None]:
     """Load one of the caller's contact points, or an error payload."""
     point = await ContactPoint.find_one(point_id)
     if point is None:
@@ -583,10 +645,10 @@ async def get_contact_card(contact_id: int) -> dict:
 async def list_contacts(
     page: int = 1,
     page_size: int = 20,
-    company: Optional[str] = None,
-    tag: Optional[str] = None,
-    favorite: Optional[bool] = None,
-    keyword: Optional[str] = None,
+    company: str | None = None,
+    tag: str | None = None,
+    favorite: bool | None = None,
+    keyword: str | None = None,
     sort_by: str = "name_normalized",
     sort_order: str = "asc",
 ) -> dict:
@@ -661,17 +723,17 @@ async def search_contacts(
 @mcp.tool()
 async def create_contact(
     name: str,
-    company: Optional[str] = None,
-    title: Optional[str] = None,
-    department: Optional[str] = None,
-    birthday: Optional[str] = None,
-    note: Optional[str] = None,
+    company: str | None = None,
+    title: str | None = None,
+    department: str | None = None,
+    birthday: str | None = None,
+    note: str | None = None,
     is_favorite: bool = False,
-    tags: Optional[list] = None,
-    mobile: Optional[str] = None,
-    email: Optional[str] = None,
-    wechat: Optional[str] = None,
-    address: Optional[str] = None,
+    tags: list | None = None,
+    mobile: str | None = None,
+    email: str | None = None,
+    wechat: str | None = None,
+    address: str | None = None,
 ) -> dict:
     """Create a new contact owned by the authenticated user.
 
@@ -743,14 +805,14 @@ async def create_contact(
 @mcp.tool()
 async def update_contact(
     contact_id: int,
-    name: Optional[str] = None,
-    company: Optional[str] = None,
-    title: Optional[str] = None,
-    department: Optional[str] = None,
-    birthday: Optional[str] = None,
-    note: Optional[str] = None,
-    is_favorite: Optional[bool] = None,
-    tags: Optional[list] = None,
+    name: str | None = None,
+    company: str | None = None,
+    title: str | None = None,
+    department: str | None = None,
+    birthday: str | None = None,
+    note: str | None = None,
+    is_favorite: bool | None = None,
+    tags: list | None = None,
 ) -> dict:
     """Update one of the authenticated user's contacts. Only provided fields change.
 
@@ -821,7 +883,7 @@ async def add_contact_point(
     contact_id: int,
     kind: str,
     value: str,
-    label: Optional[str] = None,
+    label: str | None = None,
     primary: bool = False,
 ) -> dict:
     """Add one way to reach an existing contact: a phone number, email, and so on.
@@ -853,10 +915,10 @@ async def add_contact_point(
 @mcp.tool()
 async def update_contact_point(
     point_id: int,
-    value: Optional[str] = None,
-    label: Optional[str] = None,
-    kind: Optional[str] = None,
-    primary: Optional[bool] = None,
+    value: str | None = None,
+    label: str | None = None,
+    kind: str | None = None,
+    primary: bool | None = None,
 ) -> dict:
     """Update one of the authenticated user's contact points. Only provided fields change.
 

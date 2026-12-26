@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: contact-manager 0.1.0\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Permissions"
+msgstr "权限"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "本应用可被请求执行什么，以及每项权限的含义。同一张表也以机器可读形式发布在应用清单中。"
+
+msgid "This application"
+msgstr "本应用"
+
+msgid "Multi-user address book over MCP (Streamable HTTP) and CLI, scoped to the authenticated caller."
+msgstr "通过 MCP（Streamable HTTP）与命令行提供的多用户通讯录，按已认证调用者隔离。"
+
+msgid "Base URL"
+msgstr "公开基址"
+
+msgid "Scopes"
+msgstr "权限范围"
+
+msgid "Scope"
+msgstr "权限范围"
+
+msgid "What it allows"
+msgstr "允许做什么"
+
+msgid "Suggested holder"
+msgstr "建议持有人"
+
+msgid "Risk"
+msgstr "风险等级"
+
+msgid "Enforced on"
+msgstr "生效位置"
+
+msgid "Related systems"
+msgstr "关联系统"
+
+msgid "Identity system"
+msgstr "身份体系"
+
+msgid "Sign-in"
+msgstr "登录入口"
+
+msgid "Issuer"
+msgstr "身份发行者"
+
+msgid "Audience"
+msgstr "受众"
+
+msgid "JWKS"
+msgstr "JWKS"
+
+msgid "No related systems are configured."
+msgstr "未配置关联系统。"
+
+msgid "Other applications"
+msgstr "其它应用"
+
+msgid "Not enumerated by this application"
+msgstr "本应用不枚举部署中的应用"
+
+msgid "Sign-in required"
+msgstr "需要登录"
+
+msgid "Sign in to view the permission declaration."
+msgstr "登录后查看权限申告。"
+
+msgid "Sign in"
+msgstr "登录"
+
+msgid "anonymous"
+msgstr "匿名"
+
+msgid "user"
+msgstr "用户"
+
+msgid "operator"
+msgstr "操作员"
+
+msgid "agent"
+msgstr "Agent"
+
+msgid "low"
+msgstr "低"
+
+msgid "medium"
+msgstr "中"
+
+msgid "high"
+msgstr "高"
+
+msgid "Read the caller's own contacts and export them as vCard 4.0."
+msgstr "读取调用者本人的联系人并导出为 vCard 4.0。"
+
+msgid "Create, update, soft-delete and import the caller's own contacts and their contact points."
+msgstr "创建、更新、软删除和导入调用者本人的联系人及其联系方式。"
+
+msgid "Report the caller's own identity and granted scopes."
+msgstr "报告调用者本人的身份与已授予的权限范围。"

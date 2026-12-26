@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: contact-manager 0.1.0\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Permissions"
+msgstr "Разрешения"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "Что можно поручить этому приложению и что означает каждое разрешение. Та же таблица публикуется в машиночитаемом виде в манифесте приложения."
+
+msgid "This application"
+msgstr "Это приложение"
+
+msgid "Multi-user address book over MCP (Streamable HTTP) and CLI, scoped to the authenticated caller."
+msgstr "Многопользовательская адресная книга через MCP (Streamable HTTP) и CLI, ограниченная аутентифицированным вызывающим."
+
+msgid "Base URL"
+msgstr "Базовый URL"
+
+msgid "Scopes"
+msgstr "Области разрешений"
+
+msgid "Scope"
+msgstr "Область разрешений"
+
+msgid "What it allows"
+msgstr "Что разрешает"
+
+msgid "Suggested holder"
+msgstr "Рекомендуемый держатель"
+
+msgid "Risk"
+msgstr "Риск"
+
+msgid "Enforced on"
+msgstr "Применяется к"
+
+msgid "Related systems"
+msgstr "Связанные системы"
+
+msgid "Identity system"
+msgstr "Система идентификации"
+
+msgid "Sign-in"
+msgstr "Вход"
+
+msgid "Issuer"
+msgstr "Издатель"
+
+msgid "Audience"
+msgstr "Аудитория"
+
+msgid "JWKS"
+msgstr "JWKS"
+
+msgid "No related systems are configured."
+msgstr "Связанные системы не настроены."
+
+msgid "Other applications"
+msgstr "Другие приложения"
+
+msgid "Not enumerated by this application"
+msgstr "Не перечисляются этим приложением"
+
+msgid "Sign-in required"
+msgstr "Требуется вход"
+
+msgid "Sign in to view the permission declaration."
+msgstr "Войдите, чтобы просмотреть декларацию разрешений."
+
+msgid "Sign in"
+msgstr "Войти"
+
+msgid "anonymous"
+msgstr "аноним"
+
+msgid "user"
+msgstr "пользователь"
+
+msgid "operator"
+msgstr "оператор"
+
+msgid "agent"
+msgstr "агент"
+
+msgid "low"
+msgstr "низкий"
+
+msgid "medium"
+msgstr "средний"
+
+msgid "high"
+msgstr "высокий"
+
+msgid "Read the caller's own contacts and export them as vCard 4.0."
+msgstr "Читать собственные контакты вызывающего и экспортировать их в vCard 4.0."
+
+msgid "Create, update, soft-delete and import the caller's own contacts and their contact points."
+msgstr "Создавать, обновлять, мягко удалять и импортировать собственные контакты вызывающего и их способы связи."
+
+msgid "Report the caller's own identity and granted scopes."
+msgstr "Сообщать собственную идентификацию вызывающего и предоставленные ему области разрешений."

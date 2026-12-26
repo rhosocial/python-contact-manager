@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: contact-manager 0.1.0\n"
+"Language: ar\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Permissions"
+msgstr "الأذونات"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "ما يمكن طلبه من هذا التطبيق، ومعنى كل إذن. يُنشر الجدول نفسه بصيغة مقروءة آليًا في بيان التطبيق."
+
+msgid "This application"
+msgstr "هذا التطبيق"
+
+msgid "Multi-user address book over MCP (Streamable HTTP) and CLI, scoped to the authenticated caller."
+msgstr "دفتر عناوين متعدد المستخدمين عبر MCP (Streamable HTTP) وواجهة الأوامر، محصور بالطرف المصادق عليه."
+
+msgid "Base URL"
+msgstr "العنوان الأساسي"
+
+msgid "Scopes"
+msgstr "نطاقات الأذونات"
+
+msgid "Scope"
+msgstr "نطاق الإذن"
+
+msgid "What it allows"
+msgstr "ما يسمح به"
+
+msgid "Suggested holder"
+msgstr "الحامل المقترح"
+
+msgid "Risk"
+msgstr "المخاطرة"
+
+msgid "Enforced on"
+msgstr "مفروض على"
+
+msgid "Related systems"
+msgstr "الأنظمة المرتبطة"
+
+msgid "Identity system"
+msgstr "نظام الهوية"
+
+msgid "Sign-in"
+msgstr "تسجيل الدخول"
+
+msgid "Issuer"
+msgstr "جهة الإصدار"
+
+msgid "Audience"
+msgstr "الجمهور المستهدف"
+
+msgid "JWKS"
+msgstr "JWKS"
+
+msgid "No related systems are configured."
+msgstr "لم تُهيّأ أي أنظمة مرتبطة."
+
+msgid "Other applications"
+msgstr "تطبيقات أخرى"
+
+msgid "Not enumerated by this application"
+msgstr "لا يُعدد هذا التطبيق تطبيقات النشر"
+
+msgid "Sign-in required"
+msgstr "تسجيل الدخول مطلوب"
+
+msgid "Sign in to view the permission declaration."
+msgstr "سجّل الدخول لعرض بيان الأذونات."
+
+msgid "Sign in"
+msgstr "تسجيل الدخول"
+
+msgid "anonymous"
+msgstr "مجهول"
+
+msgid "user"
+msgstr "مستخدم"
+
+msgid "operator"
+msgstr "مشغّل"
+
+msgid "agent"
+msgstr "وكيل"
+
+msgid "low"
+msgstr "منخفضة"
+
+msgid "medium"
+msgstr "متوسطة"
+
+msgid "high"
+msgstr "عالية"
+
+msgid "Read the caller's own contacts and export them as vCard 4.0."
+msgstr "قراءة جهات اتصال الطرف نفسه وتصديرها بصيغة vCard 4.0."
+
+msgid "Create, update, soft-delete and import the caller's own contacts and their contact points."
+msgstr "إنشاء جهات اتصال الطرف نفسه وتحديثها وحذفها منطقيًا واستيرادها مع وسائل الاتصال."
+
+msgid "Report the caller's own identity and granted scopes."
+msgstr "الإبلاغ عن هوية الطرف نفسه ونطاقات الأذونات الممنوحة له."

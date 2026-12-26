@@ -1,0 +1,106 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: contact-manager 0.1.0\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Permissions"
+msgstr ""
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr ""
+
+msgid "This application"
+msgstr ""
+
+msgid "Multi-user address book over MCP (Streamable HTTP) and CLI, scoped to the authenticated caller."
+msgstr ""
+
+msgid "Base URL"
+msgstr ""
+
+msgid "Scopes"
+msgstr ""
+
+msgid "Scope"
+msgstr ""
+
+msgid "What it allows"
+msgstr ""
+
+msgid "Suggested holder"
+msgstr ""
+
+msgid "Risk"
+msgstr ""
+
+msgid "Enforced on"
+msgstr ""
+
+msgid "Related systems"
+msgstr ""
+
+msgid "Identity system"
+msgstr ""
+
+msgid "Sign-in"
+msgstr ""
+
+msgid "Issuer"
+msgstr ""
+
+msgid "Audience"
+msgstr ""
+
+msgid "JWKS"
+msgstr ""
+
+msgid "No related systems are configured."
+msgstr ""
+
+msgid "Other applications"
+msgstr ""
+
+msgid "Not enumerated by this application"
+msgstr ""
+
+msgid "Sign-in required"
+msgstr ""
+
+msgid "Sign in to view the permission declaration."
+msgstr ""
+
+msgid "Sign in"
+msgstr ""
+
+msgid "anonymous"
+msgstr ""
+
+msgid "user"
+msgstr ""
+
+msgid "operator"
+msgstr ""
+
+msgid "agent"
+msgstr ""
+
+msgid "low"
+msgstr ""
+
+msgid "medium"
+msgstr ""
+
+msgid "high"
+msgstr ""
+
+msgid "Read the caller's own contacts and export them as vCard 4.0."
+msgstr ""
+
+msgid "Create, update, soft-delete and import the caller's own contacts and their contact points."
+msgstr ""
+
+msgid "Report the caller's own identity and granted scopes."
+msgstr ""

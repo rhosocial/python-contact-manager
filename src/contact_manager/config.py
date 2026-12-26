@@ -31,9 +31,8 @@ import logging
 import os
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -127,7 +126,7 @@ class EnvironmentNames:
     brand: str = DEFAULT_BRAND
 
     @classmethod
-    def from_environment(cls) -> "EnvironmentNames":
+    def from_environment(cls) -> EnvironmentNames:
         """Read ``APP_BRAND`` once, for one configuration read."""
         _ensure_env_loaded()
         brand = (os.environ.get("APP_BRAND") or "").strip()
@@ -141,7 +140,7 @@ class EnvironmentNames:
         """``CONTACT_<FIELD>``: the alias this rename ships for one release."""
         return f"{APP_FIELD_CODE}_{field}"
 
-    def value(self, field: str) -> Optional[str]:
+    def value(self, field: str) -> str | None:
         """Read one deployment value: branded first, aliased only as a fallback."""
         value = os.environ.get(f"{self.brand}_{APP_FIELD_CODE}_{field}")
         if value:
@@ -158,7 +157,7 @@ class EnvironmentNames:
         return fallback if value is None else value
 
 
-@lru_cache(maxsize=None)
+@cache
 def _report_legacy(alias: str, branded: str) -> None:
     """Say once per process that an alias still answers.
 
@@ -255,7 +254,7 @@ def _orm_logging_configs():
     yield get_default_logging_config()
     try:
         from .models import MODELS
-    except Exception:  # pragma: no cover - models not importable yet
+    except ImportError:  # pragma: no cover - models not importable yet
         return
     for model in MODELS:
         getter = getattr(model, "get_logging_config", None)
@@ -263,7 +262,7 @@ def _orm_logging_configs():
             continue
         try:
             config = getter()
-        except Exception:  # pragma: no cover - defensive
+        except Exception:  # pragma: no cover - defensive  # noqa: BLE001, S112
             continue
         if config is not None:
             yield config
@@ -329,7 +328,7 @@ def get_db_config() -> PostgresConnectionConfig:
     )
 
 
-def get_token() -> Optional[str]:
+def get_token() -> str | None:
     """Return the bearer token for a local caller, or ``None`` if none is set.
 
     ``<BRAND>_CONTACT_TOKEN_FILE`` is preferred over ``…_TOKEN`` when both are
@@ -369,7 +368,7 @@ class PoolConfigValues:
     #: pool, so the server needs ``workers * max_size`` connections in total.
 
 
-def get_pool_config() -> "PoolConfigValues":
+def get_pool_config() -> PoolConfigValues:
     names = EnvironmentNames.from_environment()
     try:
         return PoolConfigValues(
@@ -514,6 +513,7 @@ IDENTITY_FIELDS = (
     "IDENTITY_OAUTH_AUDIENCE",
     "IDENTITY_OAUTH_JWKS_URI",
     "IDENTITY_RESOURCE",
+    "IDENTITY_ACCESS_COOKIE",
 )
 
 #: Keys that only exist for the ``agentplane`` mode.  Setting one of them under
@@ -529,6 +529,11 @@ JWKS_PATH = "/protocol/openid-connect/certs"
 #: The audience the shared authorization server binds tokens for this
 #: application.  One per application; every service in the family has its own.
 DEFAULT_IDENTITY_AUDIENCE = "contact"
+
+#: The browser cookie carrying the shared access token in ``agentplane`` mode.
+#: The same name user_app sets, so the management page verifies it locally
+#: with this service's existing JWKS verifier -- no request path round trip.
+DEFAULT_IDENTITY_ACCESS_COOKIE = "RHOSOCIAL_ACCESS"
 
 
 class IdentitySystem(StrEnum):
@@ -551,7 +556,7 @@ class IdentitySystem(StrEnum):
     AGENTPLANE = "agentplane"
 
     @classmethod
-    def parse(cls, value: str, *, setting: str = "") -> "IdentitySystem":
+    def parse(cls, value: str, *, setting: str = "") -> IdentitySystem:
         """Read the selector, refusing anything that is not a registered mode.
 
         ``setting`` is the deployment's own name for the selector, supplied by
@@ -599,10 +604,11 @@ class IdentityConfig:
     """
 
     system: IdentitySystem = IdentitySystem.LOCAL
-    issuer: Optional[str] = None
+    issuer: str | None = None
     audience: str = DEFAULT_IDENTITY_AUDIENCE
-    jwks_uri: Optional[str] = None
-    resource: Optional[str] = None
+    jwks_uri: str | None = None
+    resource: str | None = None
+    access_cookie: str = DEFAULT_IDENTITY_ACCESS_COOKIE
 
     def __post_init__(self) -> None:
         # Both URLs are published verbatim (the resource) or compared exactly
@@ -638,6 +644,10 @@ class IdentityConfig:
                     f"{names.branded('IDENTITY_RESOURCE')} (or "
                     f"{names.branded('PUBLIC_URL')}) is required when "
                     f"{names.branded('IDENTITY_SYSTEM')}=agentplane"
+                )
+            if not (self.access_cookie or "").strip():
+                raise ConfigurationError(
+                    f"{names.branded('IDENTITY_ACCESS_COOKIE')} must not be blank when set"
                 )
             return
         if self.issuer is not None or self.jwks_uri is not None:
@@ -678,14 +688,14 @@ class IdentityConfig:
             return self.resource.rstrip("/")
         return f"{public_url.rstrip('/')}/mcp"
 
-    def jwks_endpoint(self) -> Optional[str]:
+    def jwks_endpoint(self) -> str | None:
         """Where the issuer publishes its keys, or ``None`` in ``local`` mode."""
         if not self.is_console or not self.issuer:
             return None
         return self.jwks_uri or f"{self.issuer.rstrip('/')}{JWKS_PATH}"
 
     @classmethod
-    def from_environment(cls) -> "IdentityConfig":
+    def from_environment(cls) -> IdentityConfig:
         """Read the canonical identity block, honouring the selector."""
         names = EnvironmentNames.from_environment()
         selector = names.value("IDENTITY_SYSTEM")
@@ -714,12 +724,16 @@ class IdentityConfig:
         audience = (names.value("IDENTITY_OAUTH_AUDIENCE") or "").strip()
         jwks_uri = (names.value("IDENTITY_OAUTH_JWKS_URI") or "").strip()
         resource = (names.value("IDENTITY_RESOURCE") or "").strip()
+        access_cookie = (
+            names.value("IDENTITY_ACCESS_COOKIE") or ""
+        ).strip() or DEFAULT_IDENTITY_ACCESS_COOKIE
         return cls(
             system=system,
             issuer=issuer,
             audience=audience or DEFAULT_IDENTITY_AUDIENCE,
             jwks_uri=jwks_uri or None,
             resource=resource or cls.mcp_resource_for(server),
+            access_cookie=access_cookie,
         )
 
     @classmethod

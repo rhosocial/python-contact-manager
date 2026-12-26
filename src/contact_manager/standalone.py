@@ -42,18 +42,21 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .permissions import PERMISSIONS_PATH
+from .routing import WebAndMcp
+
 __all__ = [
+    "TEMPLATES_DIR",
     "SessionState",
     "StandaloneIdentity",
-    "TEMPLATES_DIR",
 ]
 
 #: The Jinja shell this service supplies to the shipped login page.
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 #: Browser paths this process serves itself; everything else is the MCP app.
-WEB_PATHS = ("/",)
-WEB_PREFIXES = ("/auth/", "/static/", "/locale")
+WEB_PATHS = ("/", PERMISSIONS_PATH)
+WEB_PREFIXES = ("/auth/", "/static/", "/locale", f"{PERMISSIONS_PATH}/")
 
 
 class SessionState(BaseModel):
@@ -82,7 +85,7 @@ class StandaloneIdentity:
         for the same reason.
     """
 
-    __slots__ = ("accounts", "tokens", "_pool", "_connection")
+    __slots__ = ("_connection", "_pool", "_surface", "accounts", "tokens")
 
     def __init__(
         self,
@@ -97,6 +100,7 @@ class StandaloneIdentity:
 
         self._pool = pool
         self._connection = connection
+        self._surface: Any = None
         #: One account-state source for both verifiers: the session and the
         #: token must agree about whether an account may be used right now.
         self.accounts = AsyncUserAccountSource(status_model=AsyncUserInfo)
@@ -112,6 +116,8 @@ class StandaloneIdentity:
         a process that did not install the ``[web]`` extra — the MCP transport
         itself needs none of FastAPI.
         """
+        if self._surface is not None:
+            return self._surface
         from rhosocial.user.identity.web import (
             LocalLoginCookie,
             LocalLoginCsrf,
@@ -121,7 +127,7 @@ class StandaloneIdentity:
             LocalProfileUsernameLookup,
         )
 
-        return LocalLoginSurface(
+        self._surface = LocalLoginSurface(
             # The library's own seams: user_infos.username -> users, and
             # password_auths through a constant-time refusal for an unknown
             # name.  Named explicitly so the dependency is visible here.
@@ -147,10 +153,13 @@ class StandaloneIdentity:
             locale=LocalLoginLocale(cookie_name=web.locale_cookie),
             logout_redirect="/",
         )
+        return self._surface
 
     # -- the composed application ------------------------------------------
 
-    def app(self, mcp_app: Any, *, web: Any, resource: str) -> Any:
+    def app(
+        self, mcp_app: Any, *, web: Any, resource: str, permissions_router: Any
+    ) -> Any:
         """The ASGI application: browser routes, then the MCP transport.
 
         Not a ``Mount``: the MCP app owns the lifespan that starts the SDK's
@@ -162,6 +171,9 @@ class StandaloneIdentity:
         deployment serves.
         """
         from fastapi import FastAPI, Request
+        from fastapi.staticfiles import StaticFiles
+
+        from .permissions_web import STATIC_DIR
 
         surface = self.login_surface(web)
         app = FastAPI(
@@ -173,6 +185,7 @@ class StandaloneIdentity:
         # The shared design system first: "/static" would otherwise swallow
         # "/static/webui" (Starlette matches mounts in registration order).
         surface.mount_assets(app)
+        app.mount("/static/permissions", StaticFiles(directory=STATIC_DIR))
 
         @app.middleware("http")
         async def pooled(request, call_next):
@@ -276,7 +289,10 @@ class StandaloneIdentity:
         # The library owns the form, its submission and the CSRF check; this
         # process supplies the shell, the cookie names and the secret.
         app.include_router(surface.router)
-        return _WebAndMcp(app, mcp_app)
+        app.include_router(permissions_router)
+        return WebAndMcp(
+            app, mcp_app, paths=WEB_PATHS, prefixes=WEB_PREFIXES
+        )
 
 
 def _user_info_model() -> Any:
@@ -284,33 +300,3 @@ def _user_info_model() -> Any:
     from rhosocial.user.identity.profile import AsyncUserInfo
 
     return AsyncUserInfo
-
-
-class _WebAndMcp:
-    """Route browser paths to the web app; everything else to the MCP transport.
-
-    ``lifespan`` is forwarded to the MCP app because that is where the SDK's
-    session manager and this process's connection pool start.  An ``http``
-    request the web app does not claim reaches the same assembly a console
-    deployment serves, so the RFC 9728 document, the per-tool 403 and the body
-    cap are one implementation in both modes.
-    """
-
-    __slots__ = ("_web", "_mcp")
-
-    def __init__(self, web: Any, mcp: Any) -> None:
-        self._web = web
-        self._mcp = mcp
-
-    def _is_web(self, path: str) -> bool:
-        return path in WEB_PATHS or any(path.startswith(p) for p in WEB_PREFIXES)
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") == "lifespan":
-            await self._mcp(scope, receive, send)
-            return
-        if scope.get("type") == "http" and self._is_web(scope.get("path", "")):
-            scope["app"] = self._web
-            await self._web(scope, receive, send)
-            return
-        await self._mcp(scope, receive, send)

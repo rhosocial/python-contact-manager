@@ -1,0 +1,88 @@
+{# src/contact_manager/templates/permissions.html #}
+{#
+  The human-readable half of the permission declaration.  Every fact on this
+  page comes from DeclarationCatalogue (SCOPES / MCP_TOOL_SCOPES / manifest
+  labels / identity config); it is static, read-only, and performs no lookup.
+#}
+{% extends "base.html" %}
+
+{% block title %}{{ gettext("Permissions") }}{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="/static/permissions/permissions.css">
+{% endblock %}
+
+{% block content %}
+{% if signed_in %}
+<p class="page-subtitle">
+  {{ gettext("What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest.") }}
+</p>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("This application") }}</h2>
+  <p><strong>{{ application.id }}</strong> — {{ gettext(application.purpose) }}</p>
+  <p class="muted">{{ gettext("Base URL") }}: <code>{{ application.base_url }}</code></p>
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Scopes") }}</h2>
+  <table class="table">
+    <thead>
+      <tr>
+        <th scope="col">{{ gettext("Scope") }}</th>
+        <th scope="col">{{ gettext("What it allows") }}</th>
+        <th scope="col">{{ gettext("Suggested holder") }}</th>
+        <th scope="col">{{ gettext("Risk") }}</th>
+        <th scope="col">{{ gettext("Enforced on") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td><code>{{ row.scope }}</code><br><span class="muted">{{ row.label }}</span></td>
+        <td>{{ row.allows }}</td>
+        <td>{{ gettext(row.suggested_holder) }}</td>
+        <td>{{ gettext(row.risk) }}</td>
+        <td>
+          {% for tool in row.enforced_on %}<code>{{ tool }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Related systems") }}</h2>
+  {% if related %}
+  <ul class="plain-list">
+    {% for system in related %}
+    <li><span class="muted">{{ gettext(system.name) }}</span>: <code>{{ system.value }}</code></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">{{ gettext("No related systems are configured.") }}</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Other applications") }}</h2>
+  {% if other_apps %}
+  <ul class="plain-list">
+    {% for app in other_apps %}
+    <li><strong>{{ app.name }}</strong> — {{ app.purpose }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">{{ gettext("Not enumerated by this application") }}</p>
+  {% endif %}
+</section>
+{% else %}
+<section class="card">
+  <h2 class="card__title">{{ gettext("Sign-in required") }}</h2>
+  <p>{{ gettext("Sign in to view the permission declaration.") }}</p>
+  {% if sign_in_url %}
+  <p><a class="button" href="{{ sign_in_url }}">{{ gettext("Sign in") }}</a></p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

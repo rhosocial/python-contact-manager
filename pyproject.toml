@@ -20,15 +20,21 @@ dependencies = [
     # stored in `contacts.name_pinyin`, so search stays a plain ILIKE.
     # See .claude/plan/2026-09-30/contact-manager.md section 4.
     "pypinyin>=0.51",
-    "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
-    "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
-    "rhosocial-agentplane[mcp]>=1.0.0.dev1",
+    # Siblings are referenced by git+https to the branch they are developed on,
+    # never by a bare name and never by a local path: CI, the image build and a
+    # developer's virtual environment then install the same code.  The core and
+    # postgres refs move together -- a mismatch fails at import.
+    "rhosocial-activerecord @ git+https://github.com/rhosocial/python-activerecord.git@feature/backend-suggestions",
+    "rhosocial-activerecord-postgres @ git+https://github.com/rhosocial/python-activerecord-postgres.git@feature/backend-suggestions",
+    "rhosocial-agentplane[mcp] @ git+https://github.com/rhosocial/python-agentplane.git@main",
     # The identity library owns users, profiles, password credentials and the
     # local token table; this service provisions them through its named queries
     # and verifies credentials through its verifiers.  `[web]` brings the
-    # mountable sign-in surface and the shared design system's files.
-    "rhosocial-user[web]>=1.0.0.dev1",
-    "rhosocial-webui>=1.0.0.dev1",
+    # mountable sign-in surface and the shared design system's files.  It is a
+    # private repository: an installer has to authorise the clone first (see
+    # AGENTS.md, "Dependency sources").
+    "rhosocial-user[web] @ git+https://github.com/rhosocial/python-user.git@main",
+    "rhosocial-webui @ git+https://github.com/rhosocial/agentplane-webui.git@main",
     "uvicorn>=0.30",
 ]
 
@@ -57,7 +63,11 @@ contact-manager-mcp = "contact_manager.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-contact_manager = ["templates/*.html"]
+contact_manager = [
+    "templates/*.html",
+    "static/permissions/*.css",
+    "locales/*/LC_MESSAGES/messages.po",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
