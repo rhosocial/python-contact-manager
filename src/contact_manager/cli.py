@@ -201,7 +201,7 @@ async def _find_contact(contact_id: int) -> Contact | None:
 
 
 def _emit(data: dict) -> None:
-    if getattr(_ARGS, "human", False):
+    if _ARGS.human:
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -239,7 +239,7 @@ async def _cmd_whoami(args: argparse.Namespace) -> None:
         "scopes": granted,
         "available_scopes": list(SCOPES),
     }
-    if getattr(args, "human", False):
+    if args.human:
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -1078,6 +1078,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--token", help="Opaque local token. Falls back to $RHOSOCIAL_CONTACT_TOKEN then $RHOSOCIAL_CONTACT_TOKEN_FILE.")
 
     sub = parser.add_subparsers(dest="command")
+    # Declared up front so every grouped command answers a typed attribute
+    # (``args.point_command is None`` for a bare ``point``) instead of being
+    # probed for with ``getattr``.
+    parser.set_defaults(
+        user_command=None,
+        token_command=None,
+        point_command=None,
+        vcard_command=None,
+    )
 
     p_who = sub.add_parser("whoami", help="Show the authenticated user")
     p_who.set_defaults(func=_cmd_whoami)
@@ -1245,19 +1254,17 @@ async def _run(args: argparse.Namespace) -> None:
     # answering "unauthenticated" for it would send the caller looking for a
     # credential problem that does not exist.
     groups = {
-        "user": "user_command",
-        "token": "token_command",
-        "point": "point_command",
-        "vcard": "vcard_command",
+        "user": args.user_command,
+        "token": args.token_command,
+        "point": args.point_command,
+        "vcard": args.vcard_command,
     }
-    if args.command in groups:
-        attr = groups[args.command]
-        if not getattr(args, attr, None):
-            _err(
-                "MISSING_COMMAND",
-                f"'{args.command}' needs a subcommand. Use --help.",
-                EXIT_ARGS,
-            )
+    if args.command in groups and not groups[args.command]:
+        _err(
+            "MISSING_COMMAND",
+            f"'{args.command}' needs a subcommand. Use --help.",
+            EXIT_ARGS,
+        )
 
     _ARGS.__dict__.update(vars(args))
     try:
@@ -1285,7 +1292,7 @@ async def _run(args: argparse.Namespace) -> None:
     token: str | None = None
     if args.command not in MANAGEMENT_COMMANDS:
         try:
-            token = getattr(args, "token", None) or get_token()
+            token = args.token or get_token()
         except DatabaseError as e:
             _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
             return
