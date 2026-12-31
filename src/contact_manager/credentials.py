@@ -10,7 +10,7 @@ Two modes, two sources, and neither is a second implementation of the other:
     authorization server.
 
 ``local`` (standalone)
-    The credential check is ``rhosocial.user.identity.token.AsyncLocalTokenVerifier``
+    The credential check is ``rhosocial.user.models.identity.token.AsyncLocalTokenVerifier``
     — the library's — and it is constructed by
     :class:`contact_manager.standalone.StandaloneIdentity`, not here.  This
     module only wraps it in :class:`ScopedVerifier`, which does two things and

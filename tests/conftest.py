@@ -153,9 +153,9 @@ async def account(tables, as_user):
     ``identity.current_user_id()``, and outside a request there is nowhere else
     for it to come from.
     """
-    from rhosocial.user.identity.password import set_password_async
-    from rhosocial.user.identity.profile import create_user_async
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.password import set_password_async
+    from rhosocial.user.models.identity.profile import create_user_async
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     from contact_manager.scopes import SCOPES
 
@@ -173,9 +173,9 @@ async def second_account(tables, as_user):
     Also binds its own identity, so a test that wants the *other* side rebinds
     explicitly with ``as_user(...)``.
     """
-    from rhosocial.user.identity.password import set_password_async
-    from rhosocial.user.identity.profile import create_user_async
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.password import set_password_async
+    from rhosocial.user.models.identity.profile import create_user_async
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     from contact_manager.scopes import SCOPES
 
@@ -230,11 +230,11 @@ async def offline_identity() -> AsyncIterator[OfflinePool]:
     except ImportError:  # pragma: no cover - the test extra installs aiosqlite
         pytest.skip("aiosqlite is not installed")
 
-    from rhosocial.user.identity.models import AsyncUser
-    from rhosocial.user.identity.password import PasswordAuth
-    from rhosocial.user.identity.profile import UserInfo
-    from rhosocial.user.identity.token import LocalToken
-    from rhosocial.user.schema import create_all_async
+    from rhosocial.user.models.identity.models import AsyncUser
+    from rhosocial.user.models.identity.password import PasswordAuth
+    from rhosocial.user.models.identity.profile import UserInfo
+    from rhosocial.user.models.identity.token import LocalToken
+    from rhosocial.user.models.impl.postgres.schema import create_all_async
 
     backend = AsyncSQLiteBackend(connection_config=SQLiteConnectionConfig(database=":memory:"))
     await backend.connect()

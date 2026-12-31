@@ -224,8 +224,8 @@ def test_unauthenticated_render_never_shows_the_scope_table():
 
 
 async def _create_account(username: str, password: str):
-    from rhosocial.user.identity.password import set_password_async
-    from rhosocial.user.identity.profile import create_user_async
+    from rhosocial.user.models.identity.password import set_password_async
+    from rhosocial.user.models.identity.profile import create_user_async
 
     user = await create_user_async(username, f"{username}@example.test")
     await set_password_async(user, password)

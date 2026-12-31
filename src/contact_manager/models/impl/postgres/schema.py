@@ -74,7 +74,7 @@ from rhosocial.activerecord.backend.impl.postgres.expression.types import (
 from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 from rhosocial.activerecord.backend.options import ExecutionOptions
 from rhosocial.activerecord.backend.schema import StatementType
-from rhosocial.user.ddl.queries import NamedStatements
+from rhosocial.user.models.impl.postgres.schema import NamedStatements
 
 # Registration is by import: these are the library's optional modules, and the
 # tables only exist once their module has been imported.

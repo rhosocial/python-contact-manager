@@ -32,9 +32,9 @@ from contact_manager.models.impl.postgres import DROP_ORDER
 
 
 def _verifier():
-    from rhosocial.user.identity.profile import AsyncUserInfo
+    from rhosocial.user.models.identity.profile import AsyncUserInfo
     from rhosocial.user.identity.session import AsyncUserAccountSource
-    from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+    from rhosocial.user.models.identity.token import AsyncLocalTokenVerifier
 
     from contact_manager.config import get_identity_config, get_server_config
 
@@ -68,8 +68,8 @@ async def test_only_the_digest_is_stored(tables, account):
 
 
 async def test_a_revoked_token_is_refused(tables):
-    from rhosocial.user.identity.profile import create_user_async
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.profile import create_user_async
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     user = await create_user_async("revoked", "revoked@example.test")
     issued = await AsyncLocalTokenIssuer.issue(user.id, SCOPES)
@@ -81,8 +81,8 @@ async def test_a_revoked_token_is_refused(tables):
 async def test_an_expired_token_is_refused(tables):
     from datetime import datetime, timedelta, timezone
 
-    from rhosocial.user.identity.profile import create_user_async
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.profile import create_user_async
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     user = await create_user_async("expired", "expired@example.test")
     past = datetime.now(timezone.utc) - timedelta(hours=1)

@@ -108,8 +108,8 @@ def local_app(offline_identity, run_app, monkeypatch):
 
 async def _create_account(username: str, password: str, *, status: str = "active"):
     """A local account with a password credential, through the library helpers."""
-    from rhosocial.user.identity.password import set_password_async
-    from rhosocial.user.identity.profile import create_user_async
+    from rhosocial.user.models.identity.password import set_password_async
+    from rhosocial.user.models.identity.profile import create_user_async
 
     user = await create_user_async(username, f"{username}@example.test", status=status)
     await set_password_async(user, password)
@@ -117,7 +117,7 @@ async def _create_account(username: str, password: str, *, status: str = "active
 
 
 async def _mint_token(user_id: int, scopes=(READ,), expires_at=None) -> str:
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     issued = await AsyncLocalTokenIssuer.issue(user_id, scopes, expires_at=expires_at)
     return issued.token
@@ -361,7 +361,7 @@ async def test_disabled_account_refuses_the_session_and_the_token(
 
 
 async def test_revoked_token_is_refused(local_app, offline_identity):
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     user = await _create_account("alice", "correct horse")
     token = await _mint_token(user.id, SCOPES)

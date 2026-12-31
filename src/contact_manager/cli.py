@@ -559,8 +559,8 @@ async def _cmd_vcard_export(args: argparse.Namespace) -> None:
 
 
 async def _cmd_user_create(args: argparse.Namespace) -> None:
-    from rhosocial.user.identity.password import set_password_async
-    from rhosocial.user.identity.profile import create_user_async
+    from rhosocial.user.models.identity.password import set_password_async
+    from rhosocial.user.models.identity.profile import create_user_async
 
     email = args.email or f"{args.username}@users.local"
     try:
@@ -628,7 +628,7 @@ async def _cmd_user_set_status(args: argparse.Namespace) -> None:
     without it, re-enabling an account would make cookies issued *before* the
     disable valid again until they expire.
     """
-    from rhosocial.user.identity.profile import update_identity_async
+    from rhosocial.user.models.identity.profile import update_identity_async
     from rhosocial.user.identity.session import AsyncSessionEpoch
 
     user = await AsyncUser.find_one(args.id)
@@ -645,7 +645,7 @@ async def _cmd_user_set_status(args: argparse.Namespace) -> None:
 
 
 async def _cmd_user_set_password(args: argparse.Namespace) -> None:
-    from rhosocial.user.identity.password import set_password_async
+    from rhosocial.user.models.identity.password import set_password_async
 
     user = await AsyncUser.find_one(args.id)
     if user is None:
@@ -656,9 +656,9 @@ async def _cmd_user_set_password(args: argparse.Namespace) -> None:
 
 
 async def _cmd_token_issue(args: argparse.Namespace) -> None:
-    from rhosocial.user.identity.profile import AsyncUserInfo as _Profile
+    from rhosocial.user.models.identity.profile import AsyncUserInfo as _Profile
     from rhosocial.user.identity.session import ACTIVE_STATUS, AsyncUserAccountSource
-    from rhosocial.user.identity.token import (
+    from rhosocial.user.models.identity.token import (
         AsyncLocalTokenIssuer,
         LocalTokenExpiry,
     )
@@ -695,7 +695,7 @@ async def _cmd_token_issue(args: argparse.Namespace) -> None:
 
 
 async def _cmd_token_revoke(args: argparse.Namespace) -> None:
-    from rhosocial.user.identity.token import AsyncLocalTokenIssuer
+    from rhosocial.user.models.identity.token import AsyncLocalTokenIssuer
 
     revoked = await AsyncLocalTokenIssuer.revoke(args.id, token=args.token or None)
     if not revoked:

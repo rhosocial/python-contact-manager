@@ -18,7 +18,7 @@ Three objects come out of that one store and every surface shares them:
   and token verifiers re-read on every request, so disabling an account or
   rotating a password takes effect immediately;
 * :attr:`StandaloneIdentity.tokens` — the library's
-  :class:`~rhosocial.user.identity.token.AsyncLocalTokenVerifier`, stamped with
+  :class:`~rhosocial.user.models.identity.token.AsyncLocalTokenVerifier`, stamped with
   this deployment's RFC 8707 resource identifier;
 * the :class:`~rhosocial.user.identity.web.LocalLoginSurface` — the shipped
   sign-in page, mounted on this process's own origin with a host-only cookie,
@@ -94,9 +94,9 @@ class StandaloneIdentity:
         pool: Callable[[], Any],
         connection: Callable[[Any], Any],
     ) -> None:
-        from rhosocial.user.identity.profile import AsyncUserInfo
+        from rhosocial.user.models.identity.profile import AsyncUserInfo
         from rhosocial.user.identity.session import AsyncUserAccountSource
-        from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+        from rhosocial.user.models.identity.token import AsyncLocalTokenVerifier
 
         self._pool = pool
         self._connection = connection
@@ -297,6 +297,6 @@ class StandaloneIdentity:
 
 def _user_info_model() -> Any:
     """The library's profile model (imported lazily, once)."""
-    from rhosocial.user.identity.profile import AsyncUserInfo
+    from rhosocial.user.models.identity.profile import AsyncUserInfo
 
     return AsyncUserInfo
