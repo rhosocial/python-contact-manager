@@ -1,0 +1,24 @@
+# requirements-ci.txt
+#
+# What CI installs, listed in one place.  Every sibling this service needs is a
+# git+https direct reference to the branch it is developed on: no release
+# carries `feature/backend-suggestions` yet, and a bare name would install
+# something older than the code in this repository.  The pins mirror
+# `pyproject.toml`'s `dependencies` and move with them -- the core and postgres
+# refs are a pair, and a mismatch fails at import rather than at install.
+#
+# `rhosocial-user` and `rhosocial-webui` are private repositories.  The workflow
+# rewrites the GitHub URL with the `SIBLING_READ_TOKEN` secret before this file
+# is used, so the URLs stay in their canonical form here; the secret never
+# appears in this file.
+#
+# `dev` brings the formatters and linters a developer's virtual environment has,
+# `test` the runner the suite needs.  In `pyproject.toml` neither extra implies
+# the other, so both are named.
+-e .[dev,test]
+
+rhosocial-activerecord @ git+https://github.com/rhosocial/python-activerecord.git@feature/backend-suggestions
+rhosocial-activerecord-postgres @ git+https://github.com/rhosocial/python-activerecord-postgres.git@feature/backend-suggestions
+rhosocial-agentplane[mcp] @ git+https://github.com/rhosocial/python-agentplane.git@main
+rhosocial-user[web] @ git+https://github.com/rhosocial/python-user.git@main
+rhosocial-webui @ git+https://github.com/rhosocial/agentplane-webui.git@main

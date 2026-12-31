@@ -1,0 +1,183 @@
+# .github/workflows/test.yml
+#
+# The test suite, on the interpreter this project is developed and deployed on
+# (Python 3.14).
+#
+# Triggers: a push and a pull request on `main` and `release/**` run
+# automatically; every other branch runs only when a person asks for it
+# (`workflow_dispatch`).  Feature branches are where most commits land, and CI
+# minutes spent there are minutes spent testing code that is still moving.
+# `workflow_dispatch` offers the default branch's version of this file, so a
+# feature branch is run by dispatching with `--ref` naming it.
+#
+# One job, because the suite is small and a split would be about the database
+# only.  The two modes still run separately, in this order:
+#
+#   1. the offline suite, with no `<BRAND>_CONTACT_DB_*` value in the
+#      environment: identity paths use an in-memory SQLite database and the rest
+#      render SQL and DDL without connecting;
+#   2. the whole suite against the PostgreSQL 18 service container, live cases
+#      included -- the address book's DDL (JSONB, SERIAL) is PostgreSQL-specific,
+#      so they cannot run anywhere else.
+#
+# Dependencies: `pyproject.toml` pins five siblings to the branches they are
+# developed on, none of which is on an index yet.  `requirements-ci.txt` repeats
+# the pins so the list CI installs is readable in one place.  Two siblings are
+# private (`python-user`, `agentplane-webui`), so the job needs a repository
+# secret -- `SIBLING_READ_TOKEN` -- with read access to them, and rewrites the
+# GitHub URL for the clone.  The token reaches neither the repository nor the
+# log: it is read from the environment and never written to a file here.
+#
+# No static-check step: this repository has no `[tool.ruff]` / `[tool.black]` /
+# `[tool.isort]` / `[tool.mypy]` section in `pyproject.toml`, so a step here
+# would be checking tool defaults nobody chose.  The tools are still installed
+# through the `dev` extra, so the job matches a developer's environment.
+
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+      - 'release/**'
+  workflow_dispatch:
+
+concurrency:
+  # A newer push supersedes an in-flight run: the old one is testing code that
+  # no longer exists.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python 3.14, PostgreSQL 18
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          # Throwaway credentials: the container lives for one job.  The suite
+          # drops and recreates only this deployment's tables, inside the `cm`
+          # schema, and never touches anything else on the server.
+          POSTGRES_DB: contact_manager_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d contact_manager_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+            pyproject.toml
+
+      - name: Check the sibling read token
+        # Without it the two private siblings cannot be cloned, and pip fails
+        # with a git 404 that says nothing about the missing secret.
+        env:
+          TOKEN: ${{ secrets.SIBLING_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Set the SIBLING_READ_TOKEN repository secret with read access to rhosocial/python-user and rhosocial/agentplane-webui."
+            exit 1
+          fi
+
+      - name: Authorise the sibling clones
+        # `pyproject.toml` names every sibling as a git+https direct reference,
+        # so one install resolves the same branches CI, the image and a
+        # developer's virtual environment use.  Two of them are private; this is
+        # the rewrite the sibling repositories' workflows use.
+        env:
+          TOKEN: ${{ secrets.SIBLING_READ_TOKEN }}
+        run: |
+          git config --global \
+            url."https://x-access-token:${TOKEN}@github.com/".insteadOf \
+            "https://github.com/"
+
+      - name: Install the package and its siblings
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-ci.txt
+
+      - name: Run the offline suite (no database)
+        # No `<BRAND>_CONTACT_DB_*` value exists yet at this point, and that is
+        # the claim this step makes: identity, generated SQL and DDL, the ASGI
+        # gate, the manifest, the permission declaration and vCard all pass with
+        # no database at all.  The CLI's envelope cases run in the full suite
+        # below, where the account cases have a server.
+        run: |
+          python -m pytest tests -q \
+            --ignore=tests/test_live.py \
+            --ignore=tests/test_cli.py
+
+      - name: Write the database configuration
+        # The service container is a server; the suite owns the schema it creates
+        # on it.  Its coordinates are generated here and handed to every later
+        # step through $GITHUB_ENV.  This project has no scenarios file: its one
+        # configuration reader is `<BRAND>_CONTACT_DB_*` in the environment, with
+        # `.env` at the project root as the documented fallback, so the same
+        # block is written to both -- the environment wins, as it does for an
+        # operator.
+        run: |
+          cat > .env <<'EOF'
+          RHOSOCIAL_CONTACT_DB_HOST=127.0.0.1
+          RHOSOCIAL_CONTACT_DB_PORT=5432
+          RHOSOCIAL_CONTACT_DB_NAME=contact_manager_test
+          RHOSOCIAL_CONTACT_DB_USER=postgres
+          RHOSOCIAL_CONTACT_DB_PASSWORD=postgres
+          RHOSOCIAL_CONTACT_DB_SCHEMA=cm
+          EOF
+          cat .env >> "$GITHUB_ENV"
+
+      - name: Install the PostgreSQL client and wait for the service
+        # The service container's own health check already gates the start, but
+        # the suite skips (rather than fails) an unreachable server, so this wait
+        # is what keeps "skip" from being the answer after a slow boot.
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+          until pg_isready -h 127.0.0.1 -p 5432 -U postgres -d contact_manager_test; do
+            echo "Waiting for postgres..."
+            sleep 2
+          done
+          echo "postgres is ready!"
+
+      - name: Run the suite
+        # The live files above bind to the service container, so the interpreter
+        # is the only variable.  `-rs` prints every skip reason: a suite that
+        # skips silently reports green while covering nothing.
+        run: |
+          set -o pipefail
+          python -m pytest tests -q -rs | tee pytest.log
+
+      - name: Fail if the live suite skipped
+        # `conftest.db_config` skips when the host is unreachable, which keeps the
+        # suite runnable on a laptop and would turn a broken service container
+        # into a green run here.  With the coordinates set above, none of these
+        # messages may appear.
+        run: |
+          if grep -E 'no database configuration|PostgreSQL at [^ ]+ is unreachable|cannot provision|cannot mint' pytest.log; then
+            echo "::error::The live suite skipped: the database coordinates did not reach the tests."
+            exit 1
+          fi
