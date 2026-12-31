@@ -1,12 +1,12 @@
-# src/contact_manager/schema/migrations.py
+# src/contact_manager/models/impl/postgres/migration.py
 """Provisioning migration for the contact-manager schema.
 
-The statements are :class:`contact_manager.schema.SchemaStatements` — the
-identity library's named queries followed by this service's own — and this
+The statements are :class:`contact_manager.models.impl.postgres.schema.SchemaStatements`
+— the identity library's named queries followed by this service's own — and this
 module only hands them to the backend CLI::
 
     python -m rhosocial.activerecord.backend.impl.postgres named-migration \
-        contact_manager.schema.migrations.CreateSchema --direction up
+        contact_manager.models.impl.postgres.migration.CreateSchema --direction up
 
 ``up`` and ``down`` are idempotent by construction: every CREATE is
 ``IF NOT EXISTS`` and every DROP is ``IF EXISTS``, which is the whole reason
@@ -22,8 +22,8 @@ from __future__ import annotations
 
 from rhosocial.activerecord.backend.migration import MigrationContext, NamedMigration
 
-from ..config import get_schema_name
-from . import SchemaStatements
+from ....config import get_schema_name
+from .schema import SchemaStatements
 
 
 class CreateSchema(NamedMigration):

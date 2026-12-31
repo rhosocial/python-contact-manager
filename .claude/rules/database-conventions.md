@@ -4,7 +4,7 @@
 
 Never write a table or index name out by hand. Every name comes from
 `src/contact_manager/tables.py`, which the model (`table_name()`) and the DDL
-(`schema/queries.py`) both import.
+(`models/impl/postgres/schema.py`) both import.
 
 ```python
 from ..tables import CONTACTS
@@ -91,8 +91,8 @@ Do not read `cm_contacts`, `cm_contact_points`, or the identity tables
 (`users`, `user_infos`, `password_auths`, `local_tokens`) through `CTEQuery`,
 `SetOperationQuery` or `backend.execute`. They bypass `Model.query()` and are the only route that can
 miss the user filter. Raw SQL does not appear in application code at all: the
-schema is assembled in `schema/`, and no query is written by hand anywhere in
-`src/`.
+schema is assembled in `models/impl/postgres/schema.py`, and no query is written
+by hand anywhere in `src/`.
 
 ## Joins
 
@@ -264,14 +264,16 @@ It hands the work to the PostgreSQL backend CLI, which is also usable directly:
 
 ```bash
 python -m rhosocial.activerecord.backend.impl.postgres named-migration \
-    contact_manager.schema.migrations.CreateSchema --direction up
+    contact_manager.models.impl.postgres.migration.CreateSchema --direction up
 ```
 
-The statements are the named queries in `schema/queries.py`: plain functions
-that take the dialect and return typed PostgreSQL DDL, addressable one by one
-through `named-expression <module>.<function>`. `schema/migrations.py` orders
-them, and `schema/__init__.py` exposes the same definitions to the tests through
-`resolve_named_expression`, so the schema is written down once.
+The statements are the named queries in `models/impl/postgres/schema.py`: plain
+functions that take the dialect and return typed PostgreSQL DDL, addressable one
+by one through `named-expression <module>.<function>`. `SchemaStatements` in the
+same file orders them (identity tables first), `models/impl/postgres/migration.py`
+hands that plan to the CLI, and `models/impl/postgres/__init__.py` exposes the
+same definitions to the tests through `resolve_named_expression`, so the schema
+is written down once.
 
 There is no migration path. Every CREATE is `IF NOT EXISTS` and every DROP is
 `IF EXISTS`, and a database carrying an older shape is not upgraded in place.
@@ -302,7 +304,8 @@ database.
 Column types are the expression-layer *typed* nodes — `PostgresSerialType`,
 `VarCharType(length=...)`, `CharType(length=...)`, `TextType`, `DateType`,
 `BooleanType`, `TimestampTzType`, `JsonBType` — bound to the dialect in
-`schema/queries.py`. The dialect's `parse_type()` is gone: storage is declared,
+`models/impl/postgres/schema.py`. The dialect's `parse_type()` is gone: storage is
+declared,
 not parsed from a string. A `DATE` column round-trips to `datetime.date`, so
 `cm_contacts.birthday` is `DateType` and not a `TIMESTAMPTZ` standing in for it.
 
@@ -325,9 +328,10 @@ await backend.execute(*ix.to_sql())
 
 `CreateIndexStatement.columns` accepts `BaseExpression`, not just `str`, which is
 what makes the opclass expressible. The statement also supports
-`where` (partial), `include` and `concurrent`. `schema/_column.py`'s
-`StatementClauses.create_index()` currently takes only `list[str]` and exposes no
-`index_type`; widening it is part of adding this.
+`where` (partial), `include` and `concurrent`.
+`models/impl/postgres/schema.py`'s `StatementClauses.create_index()` currently
+takes only `list[str]` and exposes no `index_type`; widening it is part of adding
+this.
 
 ## Backend Configuration
 
@@ -356,7 +360,7 @@ of starting a new one — use it for any multi-statement model operation. A soft
 
 ## Detecting unique-constraint violations
 
-`schema/_column.py` builds `UNIQUE` columns without a name, so PostgreSQL
+`models/impl/postgres/schema.py` builds `UNIQUE` columns without a name, so PostgreSQL
 generates names like `user_infos_username_key`. Match on the table name, not on a
 remembered constraint name:
 

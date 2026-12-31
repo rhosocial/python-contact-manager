@@ -91,7 +91,7 @@ async def tables(db_config) -> AsyncIterator[AsyncPostgresBackend]:
     destroy its data.
     """
     from contact_manager.db import close_pool, connection, create_pool
-    from contact_manager.schema import create_all, drop_all
+    from contact_manager.models.impl.postgres import create_all, drop_all
 
     pool = await create_pool(db_config)
     try:

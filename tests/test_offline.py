@@ -29,13 +29,13 @@ from contact_manager.models import (
     normalize_name,
     pinyin_search_key,
 )
-from contact_manager.schema import (
+from contact_manager.models.impl.postgres import (
     DROP_ORDER,
     INDEX_EXPRESSIONS,
     TABLE_EXPRESSIONS,
     SchemaStatements,
 )
-from contact_manager.schema.migrations import CreateSchema
+from contact_manager.models.impl.postgres.migration import CreateSchema
 from contact_manager.tables import ALL_TABLES, TABLE_PREFIX
 
 

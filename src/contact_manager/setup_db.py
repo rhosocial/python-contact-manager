@@ -1,11 +1,12 @@
 # src/contact_manager/setup_db.py
 """Database schema setup.  Run as: ``contact-manager-setup-db``.
 
-The schema is the named queries in :mod:`contact_manager.schema.queries`,
-applied in order by :mod:`contact_manager.schema.migrations`; this script
-supplies the connection and hands the work to the PostgreSQL backend CLI.  It
-does not render or execute DDL itself, so the deploy step and an operator
-running the CLI by hand do exactly the same thing.
+The schema is the named queries in
+:mod:`contact_manager.models.impl.postgres.schema`, applied as a plan by
+:mod:`contact_manager.models.impl.postgres.migration`; this script supplies the
+connection and hands the work to the PostgreSQL backend CLI.  It does not render
+or execute DDL itself, so the deploy step and an operator running the CLI by hand
+do exactly the same thing.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ class SchemaDeploy:
     BACKEND = "rhosocial.activerecord.backend.impl.postgres"
 
     #: The named migration that applies ``CREATE_STATEMENTS`` in order.
-    MIGRATION = "contact_manager.schema.migrations.CreateSchema"
+    MIGRATION = "contact_manager.models.impl.postgres.migration.CreateSchema"
 
     @staticmethod
     def environment(config: Any) -> dict[str, str]:

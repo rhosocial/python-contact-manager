@@ -41,7 +41,7 @@ src/contact_manager/
 ├── standalone.py   # login surface + session + local tokens (StandaloneIdentity, composed ASGI)
 ├── auth.py         # which scope each tool needs (MCP_TOOL_SCOPES)
 ├── models/         # base.py / contact.py / contact_point.py, plus the library models it binds
-├── schema/         # SchemaStatements (library queries + own queries), migrations.py, _column.py
+│   └── impl/postgres/  # schema.py (SchemaStatements: library queries + own queries), migration.py
 ├── templates/      # base.html — the shell the library's login page extends (six languages, RTL)
 ├── vcard/          # RFC 6350 import/export: text codec, property/card, mapper, service
 ├── manifest.py     # AppManifest published at /.well-known/agent-app.json
@@ -153,8 +153,8 @@ cross-user data leak.
 4. **Do not query `cm_contacts` or `cm_contact_points` with `CTEQuery` /
    `SetOperationQuery` / `backend.execute`.** Those bypass `Model.query()` and are
    the only path that can miss the user filter. There is no hand-written SQL in
-   the application — the schema is assembled in `schema/` — so this rule has
-   nothing to route around.
+   the application — the schema is assembled in `models/impl/postgres/schema.py`
+   — so this rule has nothing to route around.
 
 5. **The MCP assembly is agentplane's `build_mcp_app`, and scopes are enforced
    per tool.** `MCPServer(auth=auth_settings(issuer, resource),

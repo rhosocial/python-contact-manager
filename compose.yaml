@@ -15,8 +15,8 @@
 # qualified with it — so drop the `postgres` service and point
 # RHOSOCIAL_CONTACT_DB_HOST at that instance.
 # `contact-manager-setup-db` only ever creates or drops tables in
-# RHOSOCIAL_CONTACT_DB_SCHEMA (see schema/__init__.py), so running both services
-# against one database is safe.
+# RHOSOCIAL_CONTACT_DB_SCHEMA (see models/impl/postgres/schema.py), so running
+# both services against one database is safe.
 
 x-db-env: &db-env
   RHOSOCIAL_CONTACT_DB_HOST: ${RHOSOCIAL_CONTACT_DB_HOST:-postgres}

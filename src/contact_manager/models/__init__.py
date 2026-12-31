@@ -13,6 +13,10 @@ Two groups, deliberately kept apart:
 
 Imported from the package rather than from submodules — the package is the
 single import surface, and submodules import each other in a cycle-prone order.
+
+The PostgreSQL side is not here: these models are dialect-neutral, and the DDL
+statements plus the plan that orders them live one level down, in
+:mod:`contact_manager.models.impl.postgres`.
 """
 
 from rhosocial.user.identity.models import AsyncUser

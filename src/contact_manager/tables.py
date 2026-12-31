@@ -6,7 +6,8 @@ in step with the other:
 
 * the model, through ``Model.table_name()`` (which is what the ORM renders into
   every statement it generates), and
-* the DDL in ``schema/``, which builds ``CREATE TABLE`` against the same name.
+* the DDL in ``models/impl/postgres/schema.py``, which builds ``CREATE TABLE``
+  against the same name.
 
 A typo in either direction is silent at import time and only surfaces as a
 relation that does not exist.  Deriving both from one constant removes the class
@@ -33,7 +34,8 @@ TABLE_PREFIX = "cm_"
 
 # ── Tables ───────────────────────────────────────────────────────────────────
 # Ordered so that a referenced table is declared before the one pointing at it;
-# schema/__init__.py builds its DDL in the same order and drops in reverse.
+# models/impl/postgres/schema.py builds its DDL in the same order and drops in
+# reverse.
 
 CONTACTS = TABLE_PREFIX + "contacts"
 CONTACT_POINTS = TABLE_PREFIX + "contact_points"

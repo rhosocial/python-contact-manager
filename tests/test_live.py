@@ -20,7 +20,7 @@ from contact_manager.models import (
     ContactPoint,
     pinyin_search_key,
 )
-from contact_manager.schema import DROP_ORDER
+from contact_manager.models.impl.postgres import DROP_ORDER
 
 
 # ── Accounts and credentials ─────────────────────────────────────────────────
@@ -529,7 +529,7 @@ async def test_drop_order_never_leaves_a_foreign_table_behind(tables):
 
 
 async def test_setup_creates_only_prefixed_tables(tables, db_config):
-    from contact_manager.schema import TABLE_EXPRESSIONS
+    from contact_manager.models.impl.postgres import TABLE_EXPRESSIONS
 
     assert all(name.startswith("cm_") for name, _ in TABLE_EXPRESSIONS)
 

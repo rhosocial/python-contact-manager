@@ -480,7 +480,7 @@ def test_console_startup_imports_neither_the_local_stack_nor_the_web_extra():
 
 
 def _statements(offline_backend, schema=None) -> list[str]:
-    from contact_manager.schema import SchemaStatements
+    from contact_manager.models.impl.postgres import SchemaStatements
 
     plan = SchemaStatements(offline_backend.dialect, schema)
     return [statement.to_sql()[0] for statement in plan.create()]
@@ -513,7 +513,7 @@ def test_without_a_schema_the_names_stay_unqualified(offline_backend):
 
 def test_the_owner_key_is_text_in_both_modes(offline_backend):
     """A mode change is a deployment change, not a schema change."""
-    from contact_manager.schema.queries import (
+    from contact_manager.models.impl.postgres.schema import (
         create_contact_points_table,
         create_contacts_table,
     )

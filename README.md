@@ -189,7 +189,7 @@ contact-manager token issue --user <id> --scope contact.contacts:read,contact.co
 ```
 
 `setup-db` 建的是 **schema 与表**，不是数据库——数据库本身要先存在。它通过后端 CLI 执行
-`contact_manager.schema.migrations.CreateSchema`：先 `CREATE SCHEMA IF NOT EXISTS`，再按
+`contact_manager.models.impl.postgres.migration.CreateSchema`：先 `CREATE SCHEMA IF NOT EXISTS`，再按
 依赖顺序建身份表（库命名查询，带 schema）与自有表。
 
 | 变量 | 说明 |
@@ -337,7 +337,7 @@ src/contact_manager/
 ├── standalone.py   # 登录面 / 会话 / 本地令牌：StandaloneIdentity 与组合 ASGI
 ├── auth.py         # 每个工具所需 scope（MCP_TOOL_SCOPES）
 ├── models/         # base.py / contact.py / contact_point.py，并集中库身份模型
-├── schema/         # SchemaStatements（库命名查询 + 自有命名查询）/ migrations.py / _column.py
+│   └── impl/postgres/  # schema.py（SchemaStatements：库命名查询 + 自有命名查询）/ migration.py
 ├── templates/      # base.html，登录页继承的宿主外壳（六语言、RTL）
 ├── vcard/          # RFC 6350 互操作：text.py / property.py / card.py / values.py / mapping.py / service.py
 ├── manifest.py     # /.well-known/agent-app.json 的 Pydantic 契约

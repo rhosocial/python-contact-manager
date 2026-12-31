@@ -209,7 +209,7 @@ def cli_schema():
         pytest.skip(f"PostgreSQL at {config.host}:{config.port} is unreachable")
 
     from contact_manager.db import close_pool, connection, create_pool
-    from contact_manager.schema import create_all
+    from contact_manager.models.impl.postgres import create_all
 
     async def _ensure():
         pool = await create_pool()
