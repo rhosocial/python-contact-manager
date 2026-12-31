@@ -222,7 +222,7 @@ class AgentAppManifest:
     #: token: the management plane holds no user credential.
     PATH = "/.well-known/agent-app.json"
     SOURCE = "https://github.com/rhosocial/python-contact-manager"
-    LICENSE = "MIT"
+    LICENSE = "Apache-2.0"
     #: The six UN working languages.  ``en`` is the source language.
     LANGUAGES = ("en", "zh-CN", "ar", "fr", "ru", "es")
     DEFAULT_LANGUAGE = "en"
