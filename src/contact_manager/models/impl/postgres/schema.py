@@ -78,9 +78,9 @@ from rhosocial.user.models.impl.postgres.schema import NamedStatements
 
 # Registration is by import: these are the library's optional modules, and the
 # tables only exist once their module has been imported.
-from rhosocial.user.identity import password as _password  # noqa: F401
-from rhosocial.user.identity import profile as _profile  # noqa: F401
-from rhosocial.user.identity import token as _local_token  # noqa: F401
+from rhosocial.user.models.identity import password as _password  # noqa: F401
+from rhosocial.user.models.identity import profile as _profile  # noqa: F401
+from rhosocial.user.models.identity import token as _local_token  # noqa: F401
 
 from ....config import get_schema_name
 from ....tables import (
