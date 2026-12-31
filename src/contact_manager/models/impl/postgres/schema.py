@@ -27,7 +27,7 @@ definition, owned by the library that also owns the models.  The three imports
 below are registration, not a declaration: the library's optional identity
 modules have to be imported before its named queries can be resolved.
 
-The rest of ``rhosocial.user.ddl.queries`` (:class:`NamedStatements`) is used by
+The rest of ``rhosocial.user.models.impl.postgres.schema`` (:class:`NamedStatements`) is used by
 :class:`SchemaStatements` the same way — one definition, no second copy.
 
 Everything is ``IF NOT EXISTS``.  There is no migration path: the DDL is the
