@@ -92,16 +92,6 @@ jobs:
             requirements-ci.txt
             pyproject.toml
 
-      - name: Check the sibling read token
-        # Without it the two private siblings cannot be cloned, and pip fails
-        # with a git 404 that says nothing about the missing secret.
-        env:
-          TOKEN: ${{ secrets.SIBLING_READ_TOKEN }}
-        run: |
-          if [ -z "$TOKEN" ]; then
-            echo "::error::Set the SIBLING_READ_TOKEN repository secret with read access to rhosocial/python-user and rhosocial/agentplane-webui."
-            exit 1
-          fi
 
       - name: Authorise the sibling clones
         # `pyproject.toml` names every sibling as a git+https direct reference,
@@ -110,10 +100,14 @@ jobs:
         # the rewrite the sibling repositories' workflows use.
         env:
           TOKEN: ${{ secrets.SIBLING_READ_TOKEN }}
+        # The siblings are public repositories now; a token is optional and only
+        # matters if one of them turns private again.
         run: |
-          git config --global \
-            url."https://x-access-token:${TOKEN}@github.com/".insteadOf \
-            "https://github.com/"
+          if [ -n "$TOKEN" ]; then
+            git config --global \
+              url."https://x-access-token:${TOKEN}@github.com/".insteadOf \
+              "https://github.com/"
+          fi
 
       - name: Install the package and its siblings
         run: |
